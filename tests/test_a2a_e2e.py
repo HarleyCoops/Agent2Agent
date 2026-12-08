@@ -58,6 +58,13 @@ class DeterministicMockChatModel(BaseChatModel):
             reply = "Which target currency would you like to convert into (for example, EUR or JPY)?"
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content=reply))])
 
+        if "Architecture facts for questions about extending or using you" in system_text:
+            reply = (
+                "Add a @tool in src/agent/tools.py, wire it into src/agent/graph.py, "
+                "and advertise an AgentSkill in src/server/a2a_server.py."
+            )
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=reply))])
+
         intent = self._parse_rule_based(last_user)
         return ChatResult(
             generations=[
@@ -350,6 +357,15 @@ async def test_single_turn_currency_and_weather_tasks(async_a2a_client: A2AClien
     assert wx_task["status"]["state"] == "completed"
     wx_text = wx_task["artifacts"][0]["parts"][0]["text"]
     assert "Weather for Tokyo" in wx_text
+
+    help_task = await async_a2a_client.asend_task(
+        task_id="task-help-1",
+        session_id="sess-1",
+        message="how can i give you new skills",
+    )
+    assert help_task["status"]["state"] == "completed"
+    help_text = help_task["artifacts"][0]["parts"][0]["text"]
+    assert "src/agent/tools.py" in help_text
 
 
 @pytest.mark.asyncio

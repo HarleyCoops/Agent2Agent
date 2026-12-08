@@ -212,13 +212,51 @@ def create_agent_graph(llm: Optional[BaseChatModel] = None) -> StateGraph:
         return state
 
     def handle_unknown_task(state: AgentState) -> AgentState:
-        guidance = (
-            "I can help you with **currency conversion** (e.g., 'Convert 100 USD to EUR') "
-            "or **weather information** (e.g., 'What is the weather in Tokyo?'). "
-            "Which task would you like to run?"
+        fallback_guidance = (
+            "I currently expose two built-in A2A skills: **Currency Conversion** "
+            "(e.g., 'Convert 100 USD to EUR') and **Weather Information** "
+            "(e.g., 'What is the weather in Tokyo?').\n\n"
+            "To add a new skill to me:\n"
+            "1. Define a `@tool` function in `src/agent/tools.py`.\n"
+            "2. Add its `task_type` and parameters to `ExtractedTaskIntent` and `execute_task` in `src/agent/graph.py`.\n"
+            "3. Advertise the new `AgentSkill` in `get_agent_card()` inside `src/server/a2a_server.py` "
+            "so peer A2A agents discover it automatically via `/.well-known/agent-card.json`."
         )
-        state.add_assistant_message(guidance)
-        state.task_state = "input-required"
+
+        try:
+            active_llm = _resolve_llm()
+            prompt = ChatPromptTemplate.from_messages(
+                [
+                    (
+                        "system",
+                        (
+                            "You are the LangGraph Agent2Agent (A2A) Assistant running inside the "
+                            "`Agent2Agent` repository.\n"
+                            "Your currently active A2A skills are:\n"
+                            "1. `currency_conversion` (live ECB Frankfurter exchange rates)\n"
+                            "2. `weather_information` (live Open-Meteo weather forecasts)\n\n"
+                            "Architecture facts for questions about extending or using you:\n"
+                            "- New local tools are added as `@tool` functions in `src/agent/tools.py`.\n"
+                            "- Intent extraction & routing live in `ExtractedTaskIntent`, `route_after_parse`, "
+                            "and `execute_task` in `src/agent/graph.py`.\n"
+                            "- Public skill discovery is advertised via `AgentSkill` entries in `get_agent_card()` "
+                            "in `src/server/a2a_server.py` (`GET /.well-known/agent-card.json`).\n"
+                            "- Peer A2A agents can also collaborate horizontally over JSON-RPC (`tasks/send`, "
+                            "`tasks/sendSubscribe`).\n\n"
+                            "Answer the user's message clearly and concisely."
+                        ),
+                    ),
+                    MessagesPlaceholder(variable_name="messages"),
+                ]
+            )
+            reply = (prompt | active_llm).invoke({"messages": _build_lc_messages(state)})
+            answer = extract_text_content(reply) or fallback_guidance
+        except Exception:
+            answer = fallback_guidance
+
+        state.add_assistant_message(answer)
+        state.set_final_response(answer)
+        state.task_state = "completed"
         return state
 
     def request_missing_parameters(state: AgentState) -> AgentState:

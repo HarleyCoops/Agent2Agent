@@ -44,16 +44,26 @@ class A2AClient:
         self._trust_env = parsed_host not in {"localhost", "127.0.0.1", "::1"}
 
     def _sync_client(self) -> httpx.Client:
+        transport = (
+            self._transport
+            if self._transport is not None
+            else httpx.HTTPTransport(retries=2)
+        )
         return httpx.Client(
             timeout=self.timeout,
-            transport=self._transport,
+            transport=transport,
             trust_env=self._trust_env,
         )
 
     def _async_client(self) -> httpx.AsyncClient:
+        transport = (
+            self._async_transport
+            if self._async_transport is not None
+            else httpx.AsyncHTTPTransport(retries=2)
+        )
         return httpx.AsyncClient(
             timeout=self.timeout,
-            transport=self._async_transport,
+            transport=transport,
             trust_env=self._trust_env,
         )
 
