@@ -4,6 +4,7 @@ from langgraph.prebuilt import create_react_agent
 from langgraph.checkpoint.memory import MemorySaver
 from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
 import httpx
+import os
 from typing import Any, Dict, AsyncIterable
 
 memory = MemorySaver()
@@ -44,7 +45,9 @@ def get_exchange_rate(
 
 class CurrencyAgent:
     def __init__(self):
-        self.model = ChatGoogleGenerativeAI(model="gemini-2.0-flash")
+        self.model = ChatGoogleGenerativeAI(
+            model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+        )
         self.tools = [get_exchange_rate]
         self.graph = create_react_agent(
             self.model, tools=self.tools, checkpointer=memory

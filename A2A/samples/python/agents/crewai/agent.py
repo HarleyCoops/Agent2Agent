@@ -44,7 +44,7 @@ class Imagedata(BaseModel):
 def get_api_key() -> str:
   """Helper method to handle API Key."""
   load_dotenv()
-  return os.getenv("GOOGLE_API_KEY")
+  return os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
 
 
 @tool("ImageGenerationTool")
@@ -98,9 +98,9 @@ def generate_image_tool(prompt: str, session_id: str, artifact_file_id: str = No
 
   try:
     response = client.models.generate_content(
-        model="gemini-2.0-flash-exp-image-generation",
+        model=os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image"),
         contents=contents,
-        config=types.GenerateContentConfig(response_modalities=["Text", "Image"]),
+        config=types.GenerateContentConfig(response_modalities=["TEXT", "IMAGE"]),
     )
   except Exception as e:
     logger.error(f"Error generating image {e}")
@@ -138,7 +138,10 @@ class ImageGenerationAgent:
 
   def __init__(self):
 
-    self.model = LLM(model="gemini/gemini-2.0-flash", api_key=get_api_key())
+    self.model = LLM(
+        model=os.getenv("CREWAI_MODEL", "gemini/gemini-3.8-flash"),
+        api_key=get_api_key(),
+    )
 
     self.image_creator_agent = Agent(
         role="Image Creation Expert",

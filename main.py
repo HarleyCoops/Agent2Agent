@@ -1,46 +1,63 @@
-"""
-Main entry point for the A2A LangGraph Demo.
-"""
+"""Unified CLI entrypoint for the Agent2Agent (A2A) LangGraph server and client."""
 
-import os
-import sys
+from __future__ import annotations
+
 import argparse
-from dotenv import load_dotenv
+import os
 
-# Load environment variables
-load_dotenv()
-
-# Initialize Sentry for error monitoring
+from src.config import get_settings
 from src.utils.sentry import initialize_sentry
 
-# Initialize Sentry
-sentry_initialized = initialize_sentry()
-if sentry_initialized:
-    print("Sentry initialized for error monitoring")
 
+def main() -> None:
+    """Parse CLI arguments and launch either the A2A server or interactive client."""
+    initialize_sentry()
 
-def main():
-    """Main entry point."""
-    parser = argparse.ArgumentParser(description="A2A LangGraph Demo")
-    parser.add_argument("--mode", choices=["server", "client"], default="server", help="Run mode (server or client)")
+    parser = argparse.ArgumentParser(
+        description="Agent2Agent (A2A) LangGraph Server & Client"
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["server", "client"],
+        default="server",
+        help="Run mode: 'server' (FastAPI JSON-RPC + SSE) or 'client' (interactive CLI)",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="Override SERVER_HOST (default: localhost)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Override SERVER_PORT (default: 10000)",
+    )
+    parser.add_argument(
+        "--url",
+        default=None,
+        help="Target A2A server URL when running in --mode client",
+    )
     args = parser.parse_args()
 
+    if args.host:
+        os.environ["SERVER_HOST"] = args.host
+    if args.port:
+        os.environ["SERVER_PORT"] = str(args.port)
+
     if args.mode == "server":
-        # Run server
-        from src.server.main import app
         import uvicorn
 
-        host = os.getenv("SERVER_HOST", "localhost")
-        port = int(os.getenv("SERVER_PORT", "10000"))
+        from src.server.main import app
 
-        print(f"Starting A2A server at http://{host}:{port}")
-        uvicorn.run(app, host=host, port=port)
-
-    elif args.mode == "client":
-        # Run client
+        settings = get_settings()
+        print(f"Starting A2A server at {settings.agent_url}")
+        print(f"Agent Card: {settings.agent_url}/.well-known/agent-card.json")
+        uvicorn.run(app, host=settings.server_host, port=settings.server_port)
+    else:
         from src.client.main import run_client
 
-        run_client()
+        run_client(server_url=args.url)
 
 
 if __name__ == "__main__":

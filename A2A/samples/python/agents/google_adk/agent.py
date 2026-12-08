@@ -1,4 +1,5 @@
 import json
+import os
 import random
 from typing import Any, AsyncIterable, Dict, Optional
 from google.adk.agents.llm_agent import LlmAgent
@@ -176,7 +177,7 @@ class ReimbursementAgent:
   def _build_agent(self) -> LlmAgent:
     """Builds the LLM agent for the reimbursement agent."""
     return LlmAgent(
-        model="gemini-2.0-flash-001",
+        model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
         name="reimbursement_agent",
         description=(
             "This agent handles the reimbursement process for the employees"

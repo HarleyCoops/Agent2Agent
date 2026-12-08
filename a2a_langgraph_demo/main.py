@@ -1,47 +1,15 @@
-"""
-Main entry point for the A2A LangGraph Demo.
-"""
+"""Backward-compatible wrapper forwarding to the consolidated root entrypoint."""
 
-import os
+from __future__ import annotations
+
 import sys
-import argparse
-from dotenv import load_dotenv
+from pathlib import Path
 
-# Load environment variables
-load_dotenv()
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-# Initialize Sentry for error monitoring
-from src.utils.sentry import initialize_sentry
-
-# Initialize Sentry
-sentry_initialized = initialize_sentry()
-if sentry_initialized:
-    print("Sentry initialized for error monitoring")
-
-
-def main():
-    """Main entry point."""
-    parser = argparse.ArgumentParser(description="A2A LangGraph Demo")
-    parser.add_argument("--mode", choices=["server", "client"], default="server", help="Run mode (server or client)")
-    args = parser.parse_args()
-
-    if args.mode == "server":
-        # Run server
-        from src.server.main import app
-        import uvicorn
-
-        host = os.getenv("SERVER_HOST", "localhost")
-        port = int(os.getenv("SERVER_PORT", "10000"))
-
-        print(f"Starting A2A server at http://{host}:{port}")
-        uvicorn.run(app, host=host, port=port)
-
-    elif args.mode == "client":
-        # Run client
-        from src.client.main import run_client
-
-        run_client()
-
+from main import main  # noqa: E402
 
 if __name__ == "__main__":
     main()

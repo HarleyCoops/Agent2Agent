@@ -3,19 +3,18 @@ name = "a2a-python-example-ui"
 version = "0.1.0"
 description = "Agent2Agent example UI"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.12"
 dependencies = [
-    "asyncio>=3.4.3",
-    "httpx>=0.28.1",
-    "httpx-sse>=0.4.0",
-    "pydantic>=2.10.6",
-    "fastapi>=0.115.0",
-    "uvicorn>=0.34.0",
+    "httpx>=0.29.0",
+    "httpx-sse>=0.4.3",
+    "pydantic>=2.14.4",
+    "fastapi>=0.165.2",
+    "uvicorn>=0.56.0",
     "mesop>=1.2.5",
     "a2a-samples",
     "pandas>=2.2.0",
-    "google-genai>=1.9.0",
-    "google-adk>=0.0.3",
+    "google-genai>=3.8.0",
+    "google-adk>=2.16.0",
 ]
 
 [tool.hatch.build.targets.wheel]

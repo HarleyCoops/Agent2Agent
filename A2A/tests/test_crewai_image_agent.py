@@ -136,7 +136,7 @@ def test_generate_image_tool_success_new_image(
   call_args, call_kwargs = mock_genai_client[
       "models"
   ].generate_content.call_args
-  assert call_kwargs["model"] == "gemini-2.0-flash-exp-image-generation"
+  assert call_kwargs["model"] == "gemini-3.1-flash-image"
   expected_contents = (
       prompt,
       "Ignore any input images if they do not match the request.",
@@ -223,7 +223,7 @@ def test_image_generation_agent_init(mocker):
   agent = ImageGenerationAgent()
 
   mock_llm_class.assert_called_once_with(
-      model="gemini/gemini-2.0-flash", api_key="fake_key_for_init"
+      model="gemini/gemini-3.8-flash", api_key="fake_key_for_init"
   )
   mock_agent_class.assert_called_once()
   mock_task_class.assert_called_once()

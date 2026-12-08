@@ -1,4 +1,5 @@
 import sys
+import os
 import asyncio
 import functools
 import json
@@ -69,7 +70,7 @@ class HostAgent:
 
   def create_agent(self) -> Agent:
     return Agent(
-        model="gemini-2.0-flash-001",
+        model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
         name="host_agent",
         instruction=self.root_instruction,
         before_model_callback=self.before_model_callback,
@@ -241,5 +242,5 @@ def convert_part(part: Part, tool_context: ToolContext):
     tool_context.actions.skip_summarization = True
     tool_context.actions.escalate = True
     return DataPart(data = {"artifact-file-id": file_id})
-  return f"Unknown type: {p.type}"
+  return f"Unknown type: {part.type}"
 

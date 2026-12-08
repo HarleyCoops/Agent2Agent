@@ -1,317 +1,365 @@
-"""
-LangGraph implementation of the agent.
-"""
+"""LangGraph stateful workflow implementing A2A task lifecycle transitions."""
 
-import os
-from typing import Dict, List, Tuple, Optional, Any, Union, Annotated
-from dotenv import load_dotenv
+from __future__ import annotations
+
 import json
+import re
+from typing import Any, Dict, List, Literal, Optional
 
-from langchain_openai import ChatOpenAI
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain.schema import AIMessage, HumanMessage
-from langchain.tools import tool
-from langchain_core.messages import BaseMessage
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langgraph.graph import END, START, StateGraph
+from pydantic import BaseModel, Field
 
-from langgraph.graph import StateGraph, END
-from langgraph.prebuilt import ToolExecutor
-
+from .llm import MissingLLMConfigurationError, extract_text_content, get_chat_model
 from .state import AgentState
-from .tools import convert_currency, get_weather
-
-# Load environment variables
-load_dotenv()
-
-# Initialize LLM
-if os.getenv("OPENAI_API_KEY"):
-    llm = ChatOpenAI(model="gpt-3.5-turbo-0125", temperature=0)
-elif os.getenv("GOOGLE_API_KEY"):
-    llm = ChatGoogleGenerativeAI(model="gemini-1.5-pro", temperature=0)
-else:
-    raise ValueError("No API key found. Please set OPENAI_API_KEY or GOOGLE_API_KEY in .env file.")
+from .tools import currency_conversion, weather_information
 
 
-# Define tools
-@tool
-def currency_conversion(amount: float, from_currency: str, to_currency: str) -> str:
-    """Convert an amount from one currency to another."""
-    return convert_currency(amount, from_currency, to_currency)
+class ExtractedTaskIntent(BaseModel):
+    """Structured intent and parameter extraction across multi-turn A2A conversations."""
+
+    task_type: Literal["currency_conversion", "weather_information", "unknown"] = Field(
+        default="unknown",
+        description=(
+            "The task requested by the user: 'currency_conversion', 'weather_information', "
+            "or 'unknown' if unclear or unrelated."
+        ),
+    )
+    amount: Optional[float] = Field(
+        default=None,
+        description="Numeric monetary amount to convert (e.g., 100.0). Omit if not specified.",
+    )
+    from_currency: Optional[str] = Field(
+        default=None,
+        description="3-letter ISO-4217 source currency code (e.g., 'USD', 'GBP'). Omit if not specified.",
+    )
+    to_currency: Optional[str] = Field(
+        default=None,
+        description="3-letter ISO-4217 target currency code (e.g., 'EUR', 'JPY'). Omit if not specified.",
+    )
+    location: Optional[str] = Field(
+        default=None,
+        description="City or geographic location for weather lookup (e.g., 'Tokyo', 'London').",
+    )
+    date: Optional[str] = Field(
+        default=None,
+        description="Optional ISO date 'YYYY-MM-DD' if the user requested a specific date.",
+    )
 
 
-@tool
-def weather_information(location: str, date: Optional[str] = None) -> str:
-    """Get weather information for a location."""
-    return get_weather(location, date)
+_JSON_BLOCK_RE = re.compile(r"\{[\s\S]*\}")
 
 
-# Create tool executor
-tools = [currency_conversion, weather_information]
-tool_executor = ToolExecutor(tools)
+def _build_lc_messages(state: AgentState) -> List[BaseMessage]:
+    return [
+        HumanMessage(content=msg.content)
+        if msg.role == "user"
+        else AIMessage(content=msg.content)
+        for msg in state.messages
+    ]
 
 
-# Define graph nodes
-def parse_input(state: AgentState) -> AgentState:
-    """Parse the user input and extract parameters."""
-    # Get the last user message
-    user_message = state.get_last_user_message()
-    if not user_message:
-        state.set_error("No user message found")
-        return state
-    
-    # Update task state
-    state.task_state = "working"
-    state.add_intermediate_response("Analyzing your request...")
-    
-    # Create a prompt to extract parameters
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", """You are an AI assistant that extracts parameters from user queries.
-        Extract the following parameters if present:
-        - task_type: The type of task (currency_conversion or weather_information)
-        - amount: The amount to convert (for currency conversion)
-        - from_currency: The source currency (for currency conversion)
-        - to_currency: The target currency (for currency conversion)
-        - location: The location (for weather information)
-        - date: The date (for weather information)
-        
-        Return the parameters as a JSON object. If a parameter is not present, do not include it.
-        """),
-        ("user", "{input}")
-    ])
-    
-    # Extract parameters
-    chain = prompt | llm
-    response = chain.invoke({"input": user_message})
-    
+def _parse_intent_fallback(raw_text: str) -> ExtractedTaskIntent:
+    """Parse JSON (including fenced markdown JSON) into ExtractedTaskIntent."""
+    match = _JSON_BLOCK_RE.search(raw_text)
+    if not match:
+        return ExtractedTaskIntent(task_type="unknown")
+    data = json.loads(match.group(0))
+    clean = {k: v for k, v in data.items() if v is not None and v != ""}
+    return ExtractedTaskIntent.model_validate(clean)
+
+
+def _extract_intent_with_llm(llm: BaseChatModel, state: AgentState) -> ExtractedTaskIntent:
+    """Extract structured intent and parameters using native structured output with JSON fallback."""
+    prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                (
+                    "You are a parameter extraction engine for an Agent2Agent (A2A) assistant "
+                    "supporting two skills:\n"
+                    "1. 'currency_conversion' (requires: amount, from_currency, to_currency; optional: date)\n"
+                    "2. 'weather_information' (requires: location; optional: date)\n\n"
+                    "Previously collected parameters in this task session: {existing_params}\n\n"
+                    "Analyze the conversation history (especially the latest user reply in context of any "
+                    "question just asked by the assistant). Preserve previously collected parameters unless "
+                    "the user explicitly changes them or switches to a different task. "
+                    "Normalize currency names/symbols (e.g., dollars -> USD, euros -> EUR, yen -> JPY, pounds -> GBP) "
+                    "to 3-letter ISO-4217 codes. Only populate fields actually provided by the user."
+                ),
+            ),
+            MessagesPlaceholder(variable_name="messages"),
+        ]
+    )
+
+    payload = {
+        "existing_params": json.dumps(state.parameters),
+        "messages": _build_lc_messages(state),
+    }
+
     try:
-        # Try to parse the response as JSON
-        parameters = json.loads(response.content)
-        state.parameters.update(parameters)
-    except (json.JSONDecodeError, AttributeError):
-        # If parsing fails, use a more direct approach
-        state.add_intermediate_response("Analyzing your request further...")
-        
-        # Create a more structured prompt
-        structured_prompt = ChatPromptTemplate.from_messages([
-            ("system", """Extract parameters from the user query and return them in this exact JSON format:
-            {
-                "task_type": "currency_conversion OR weather_information",
-                "amount": number (for currency conversion),
-                "from_currency": "currency code" (for currency conversion),
-                "to_currency": "currency code" (for currency conversion),
-                "location": "city name" (for weather information),
-                "date": "YYYY-MM-DD" (for weather information, optional)
-            }
-            
-            Only include parameters that are present in the query. Return valid JSON.
-            """),
-            ("user", "{input}")
-        ])
-        
-        chain = structured_prompt | llm
-        response = chain.invoke({"input": user_message})
-        
-        try:
-            parameters = json.loads(response.content)
-            state.parameters.update(parameters)
-        except (json.JSONDecodeError, AttributeError):
-            state.set_error("Failed to parse parameters from user input")
-            return state
-    
-    return state
+        structured_llm = llm.with_structured_output(ExtractedTaskIntent)
+        result = (prompt | structured_llm).invoke(payload)
+        if isinstance(result, ExtractedTaskIntent):
+            return result
+        if isinstance(result, dict):
+            return ExtractedTaskIntent.model_validate(result)
+    except (NotImplementedError, AttributeError, ValueError, TypeError):
+        pass
+
+    # Fallback for custom/mock LLMs that return JSON text directly
+    fallback_prompt = ChatPromptTemplate.from_messages(
+        [
+            (
+                "system",
+                (
+                    "Extract task parameters from the conversation and return ONLY a valid JSON object "
+                    "with keys from: task_type ('currency_conversion' | 'weather_information' | 'unknown'), "
+                    "amount (number), from_currency (3-letter code), to_currency (3-letter code), "
+                    "location (string), date ('YYYY-MM-DD'). Omit any key not yet provided.\n"
+                    "Previously collected parameters: {existing_params}"
+                ),
+            ),
+            MessagesPlaceholder(variable_name="messages"),
+        ]
+    )
+    raw_response = (fallback_prompt | llm).invoke(payload)
+    return _parse_intent_fallback(extract_text_content(raw_response))
 
 
-def check_parameters(state: AgentState) -> str:
-    """Check if all required parameters are present."""
+def _merge_intent_into_state(state: AgentState, intent: ExtractedTaskIntent) -> None:
+    """Merge newly extracted parameters into state while handling task switches cleanly."""
+    previous_task = state.parameters.get("task_type")
+    if intent.task_type != "unknown":
+        if previous_task and previous_task != intent.task_type:
+            state.parameters = {}
+        state.parameters["task_type"] = intent.task_type
+
+    updates: Dict[str, Any] = {
+        "amount": intent.amount,
+        "from_currency": intent.from_currency.upper() if intent.from_currency else None,
+        "to_currency": intent.to_currency.upper() if intent.to_currency else None,
+        "location": intent.location.strip() if intent.location else None,
+        "date": intent.date.strip() if intent.date else None,
+    }
+    for key, value in updates.items():
+        if value is not None and value != "":
+            state.parameters[key] = value
+
+    # Default amount to 1.0 when user asks "What is the exchange rate from USD to EUR?"
+    last_msg = (state.get_last_user_message() or "").lower()
+    if (
+        state.parameters.get("task_type") == "currency_conversion"
+        and "amount" not in state.parameters
+        and "from_currency" in state.parameters
+        and "to_currency" in state.parameters
+        and ("exchange rate" in last_msg or "rate between" in last_msg)
+    ):
+        state.parameters["amount"] = 1.0
+
+
+def route_after_parse(state: AgentState) -> str:
+    """Determine the next LangGraph branch after parameter extraction."""
+    if state.task_state == "failed" or state.error:
+        return "failed"
+
     task_type = state.parameters.get("task_type")
-    
-    if not task_type:
-        return "unknown_task"
-    
     if task_type == "currency_conversion":
-        required_params = ["amount", "from_currency", "to_currency"]
-        missing_params = [p for p in required_params if p not in state.parameters]
-        
-        if missing_params:
-            return "missing_parameters"
-        else:
+        required = ("amount", "from_currency", "to_currency")
+        if all(state.parameters.get(k) is not None for k in required):
             return "complete_parameters"
-    
-    elif task_type == "weather_information":
-        if "location" not in state.parameters:
-            return "missing_parameters"
-        else:
+        return "missing_parameters"
+
+    if task_type == "weather_information":
+        if state.parameters.get("location"):
             return "complete_parameters"
-    
+        return "missing_parameters"
+
     return "unknown_task"
 
 
-def handle_unknown_task(state: AgentState) -> AgentState:
-    """Handle unknown task types."""
-    # Create a prompt to determine the task type
-    prompt = ChatPromptTemplate.from_messages([
-        ("system", """You are an AI assistant that helps users with currency conversion and weather information.
-        Based on the user's message, determine if they want:
-        1. Currency conversion (task_type: currency_conversion)
-        2. Weather information (task_type: weather_information)
-        3. Something else (task_type: unknown)
-        
-        Return your determination as a JSON object with a task_type field.
-        """),
-        MessagesPlaceholder(variable_name="messages"),
-    ])
-    
-    # Get conversation history
-    messages = [HumanMessage(content=msg.content) if msg.role == "user" else AIMessage(content=msg.content) 
-                for msg in state.messages]
-    
-    # Determine task type
-    chain = prompt | llm
-    response = chain.invoke({"messages": messages})
-    
-    try:
-        result = json.loads(response.content)
-        state.parameters["task_type"] = result.get("task_type", "unknown")
-    except (json.JSONDecodeError, AttributeError):
-        state.parameters["task_type"] = "unknown"
-    
-    if state.parameters["task_type"] == "unknown":
-        # Ask the user what they want to do
-        response = "I can help with currency conversion or weather information. What would you like to know?"
-        state.add_assistant_message(response)
-        state.task_state = "input-required"
-    
-    return state
+def create_agent_graph(llm: Optional[BaseChatModel] = None) -> StateGraph:
+    """Construct the LangGraph StateGraph for A2A task processing.
 
+    Args:
+        llm: Optional pre-configured chat model (useful for testing or custom injection).
+            When omitted, the configured Gemini or OpenAI model is resolved lazily at runtime.
+    """
 
-def request_missing_parameters(state: AgentState) -> AgentState:
-    """Request missing parameters from the user."""
-    task_type = state.parameters.get("task_type")
-    
-    if task_type == "currency_conversion":
-        required_params = ["amount", "from_currency", "to_currency"]
-        missing_params = [p for p in required_params if p not in state.parameters]
-        
-        # Create a prompt to ask for missing parameters
-        prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are an AI assistant that helps users with currency conversion.
-            The user wants to convert currency, but some parameters are missing.
-            Ask for the missing parameters in a conversational way.
-            
-            Missing parameters: {missing_params}
-            Current parameters: {current_params}
-            """),
-            MessagesPlaceholder(variable_name="messages"),
-        ])
-        
-        # Get conversation history
-        messages = [HumanMessage(content=msg.content) if msg.role == "user" else AIMessage(content=msg.content) 
-                    for msg in state.messages]
-        
-        # Generate response
-        chain = prompt | llm
-        response = chain.invoke({
-            "messages": messages,
-            "missing_params": missing_params,
-            "current_params": {k: v for k, v in state.parameters.items() if k in required_params}
-        })
-        
-        # Update state
-        state.add_assistant_message(response.content)
+    def _resolve_llm() -> BaseChatModel:
+        return llm if llm is not None else get_chat_model()
+
+    def parse_input(state: AgentState) -> AgentState:
+        user_message = state.get_last_user_message()
+        if not user_message or not user_message.strip():
+            state.set_error("No user message text found in A2A payload.")
+            return state
+
+        state.task_state = "working"
+        state.add_intermediate_response("Analyzing request and extracting task parameters...")
+
+        try:
+            active_llm = _resolve_llm()
+            intent = _extract_intent_with_llm(active_llm, state)
+            _merge_intent_into_state(state, intent)
+        except MissingLLMConfigurationError as exc:
+            state.set_error(str(exc))
+        except Exception as exc:
+            state.set_error(f"Failed to analyze user input: {exc}")
+
+        return state
+
+    def handle_unknown_task(state: AgentState) -> AgentState:
+        guidance = (
+            "I can help you with **currency conversion** (e.g., 'Convert 100 USD to EUR') "
+            "or **weather information** (e.g., 'What is the weather in Tokyo?'). "
+            "Which task would you like to run?"
+        )
+        state.add_assistant_message(guidance)
         state.task_state = "input-required"
-    
-    elif task_type == "weather_information":
-        if "location" not in state.parameters:
-            response = "Which location would you like to get weather information for?"
-            state.add_assistant_message(response)
+        return state
+
+    def request_missing_parameters(state: AgentState) -> AgentState:
+        task_type = state.parameters.get("task_type")
+
+        if task_type == "currency_conversion":
+            required_params = ["amount", "from_currency", "to_currency"]
+            missing = [p for p in required_params if state.parameters.get(p) is None]
+            collected = {k: state.parameters[k] for k in required_params if k in state.parameters}
+
+            fallback_labels = {
+                "amount": "the amount to convert",
+                "from_currency": "the source currency code (e.g., USD)",
+                "to_currency": "the target currency code (e.g., EUR)",
+            }
+            fallback_question = (
+                "To complete the currency conversion, please provide "
+                + ", ".join(fallback_labels[m] for m in missing)
+                + "."
+            )
+
+            try:
+                active_llm = _resolve_llm()
+                prompt = ChatPromptTemplate.from_messages(
+                    [
+                        (
+                            "system",
+                            (
+                                "You are a concise currency-conversion assistant. "
+                                "Politely ask the user ONLY for the missing parameters listed below.\n"
+                                "Missing parameters: {missing_params}\n"
+                                "Already collected parameters: {current_params}"
+                            ),
+                        ),
+                        MessagesPlaceholder(variable_name="messages"),
+                    ]
+                )
+                reply = (prompt | active_llm).invoke(
+                    {
+                        "messages": _build_lc_messages(state),
+                        "missing_params": missing,
+                        "current_params": collected,
+                    }
+                )
+                question = extract_text_content(reply) or fallback_question
+            except Exception:
+                question = fallback_question
+
+            state.add_assistant_message(question)
             state.task_state = "input-required"
-    
-    return state
+            return state
 
+        if task_type == "weather_information":
+            question = "Which city or location would you like weather information for?"
+            state.add_assistant_message(question)
+            state.task_state = "input-required"
+            return state
 
-def execute_task(state: AgentState) -> AgentState:
-    """Execute the task with the given parameters."""
-    task_type = state.parameters.get("task_type")
-    
-    if task_type == "currency_conversion":
-        try:
-            amount = float(state.parameters.get("amount"))
-            from_currency = state.parameters.get("from_currency")
-            to_currency = state.parameters.get("to_currency")
-            
-            # Execute the tool
-            result = tool_executor.invoke({
-                "tool_name": "currency_conversion",
-                "amount": amount,
-                "from_currency": from_currency,
-                "to_currency": to_currency
-            })
-            
-            # Update state
-            state.add_intermediate_response(f"Converting {amount} {from_currency} to {to_currency}...")
-            state.add_assistant_message(result)
-            state.set_final_response(result)
-            state.task_state = "completed"
-        
-        except Exception as e:
-            state.set_error(f"Error executing currency conversion: {str(e)}")
-    
-    elif task_type == "weather_information":
-        try:
-            location = state.parameters.get("location")
-            date = state.parameters.get("date")
-            
-            # Execute the tool
-            result = tool_executor.invoke({
-                "tool_name": "weather_information",
-                "location": location,
-                "date": date
-            })
-            
-            # Update state
-            state.add_intermediate_response(f"Getting weather information for {location}...")
-            state.add_assistant_message(result)
-            state.set_final_response(result)
-            state.task_state = "completed"
-        
-        except Exception as e:
-            state.set_error(f"Error executing weather information: {str(e)}")
-    
-    return state
+        return handle_unknown_task(state)
 
+    def execute_task(state: AgentState) -> AgentState:
+        task_type = state.parameters.get("task_type")
 
-# Create the graph
-def create_agent_graph() -> StateGraph:
-    """Create the LangGraph agent graph."""
+        if task_type == "currency_conversion":
+            try:
+                amount = float(state.parameters["amount"])
+                from_currency = str(state.parameters["from_currency"])
+                to_currency = str(state.parameters["to_currency"])
+                date = state.parameters.get("date")
+
+                state.add_intermediate_response(
+                    f"Fetching exchange rate for {amount:g} {from_currency} -> {to_currency}..."
+                )
+                result = currency_conversion.invoke(
+                    {
+                        "amount": amount,
+                        "from_currency": from_currency,
+                        "to_currency": to_currency,
+                        "date": date,
+                    }
+                )
+                if str(result).startswith("Error:"):
+                    state.set_error(str(result))
+                    return state
+
+                state.add_assistant_message(str(result))
+                state.set_final_response(str(result))
+                state.task_state = "completed"
+            except Exception as exc:
+                state.set_error(f"Error executing currency conversion: {exc}")
+            return state
+
+        if task_type == "weather_information":
+            try:
+                location = str(state.parameters["location"])
+                date = state.parameters.get("date")
+
+                state.add_intermediate_response(f"Fetching weather forecast for {location}...")
+                result = weather_information.invoke({"location": location, "date": date})
+                if str(result).startswith("Error:"):
+                    state.set_error(str(result))
+                    return state
+
+                state.add_assistant_message(str(result))
+                state.set_final_response(str(result))
+                state.task_state = "completed"
+            except Exception as exc:
+                state.set_error(f"Error executing weather lookup: {exc}")
+            return state
+
+        state.set_error(f"Unsupported task_type: {task_type}")
+        return state
+
     graph = StateGraph(AgentState)
-    
-    # Add nodes
     graph.add_node("parse_input", parse_input)
     graph.add_node("handle_unknown_task", handle_unknown_task)
     graph.add_node("request_missing_parameters", request_missing_parameters)
     graph.add_node("execute_task", execute_task)
-    
-    # Add edges
-    graph.add_edge("parse_input", check_parameters)
+
+    graph.add_edge(START, "parse_input")
     graph.add_conditional_edges(
-        check_parameters,
+        "parse_input",
+        route_after_parse,
         {
+            "failed": END,
             "unknown_task": "handle_unknown_task",
             "missing_parameters": "request_missing_parameters",
-            "complete_parameters": "execute_task"
-        }
+            "complete_parameters": "execute_task",
+        },
     )
-    
-    # Set the entry point
-    graph.set_entry_point("parse_input")
-    
-    # Add end states
     graph.add_edge("execute_task", END)
     graph.add_edge("handle_unknown_task", END)
     graph.add_edge("request_missing_parameters", END)
-    
+
     return graph
 
 
-# Compile the graph
-agent_graph = create_agent_graph().compile()
+def compile_agent_graph(llm: Optional[BaseChatModel] = None):
+    """Compile and return an executable LangGraph CompiledStateGraph."""
+    return create_agent_graph(llm=llm).compile()
+
+
+# Default compiled graph (safe to import without API keys due to lazy LLM resolution)
+agent_graph = compile_agent_graph()

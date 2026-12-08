@@ -5,8 +5,8 @@ description = "Generate or modify images using A2A and CrewAI"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "crewai[tools]>=0.95.0",
-    "google-genai>=1.9.0",
+    "crewai[tools]>=1.15.50",
+    "google-genai>=3.8.0",
     "a2a-samples",
 ]
 

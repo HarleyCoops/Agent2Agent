@@ -1,84 +1,101 @@
-"""
-State definitions for the LangGraph agent.
-"""
+"""State definitions for the LangGraph A2A agent."""
 
-from typing import Dict, List, Optional, Any, Union
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Literal, Optional, Union
+
 from pydantic import BaseModel, Field
-from datetime import datetime
+
+
+TaskLifecycleState = Literal[
+    "submitted",
+    "created",
+    "working",
+    "input-required",
+    "completed",
+    "failed",
+    "canceled",
+]
+
+
+def utc_now_iso() -> str:
+    """Return an ISO-8601 UTC timestamp."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 class Message(BaseModel):
-    """A message in the conversation."""
-    role: str
+    """A single turn in the agent's internal conversation history."""
+
+    role: Literal["user", "assistant"]
     content: str
+    timestamp: str = Field(default_factory=utc_now_iso)
 
 
 class AgentState(BaseModel):
-    """The state of the agent."""
-    
-    # Conversation history
+    """Stateful execution context tracked across LangGraph nodes and multi-turn A2A tasks."""
+
     messages: List[Message] = Field(default_factory=list)
-    
-    # Task-specific parameters
     parameters: Dict[str, Any] = Field(default_factory=dict)
-    
-    # A2A task state: created, working, input-required, completed, failed, canceled
-    task_state: str = "created"
-    
-    # Additional context
+    task_state: TaskLifecycleState = "submitted"
     context: Dict[str, Any] = Field(default_factory=dict)
-    
-    # Timestamp of the last update
-    last_updated: str = Field(default_factory=lambda: datetime.now().isoformat())
-    
-    # Final response to be returned
+    last_updated: str = Field(default_factory=utc_now_iso)
     final_response: Optional[str] = None
-    
-    # Intermediate responses for streaming
     intermediate_responses: List[str] = Field(default_factory=list)
-    
-    # Error message if any
     error: Optional[str] = None
-    
+
+    @classmethod
+    def coerce(cls, value: Union["AgentState", Dict[str, Any]]) -> "AgentState":
+        """Convert a LangGraph state dictionary or AgentState instance into an AgentState."""
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, dict):
+            return cls.model_validate(value)
+        raise TypeError(f"Cannot coerce {type(value)!r} to AgentState")
+
     def add_user_message(self, content: str) -> None:
-        """Add a user message to the conversation history."""
+        """Append a user message and reset per-turn transient buffers."""
         self.messages.append(Message(role="user", content=content))
-        self.last_updated = datetime.now().isoformat()
-    
+        self.intermediate_responses = []
+        self.error = None
+        if self.task_state == "completed":
+            self.final_response = None
+        self.last_updated = utc_now_iso()
+
     def add_assistant_message(self, content: str) -> None:
-        """Add an assistant message to the conversation history."""
+        """Append an assistant message to conversation history."""
         self.messages.append(Message(role="assistant", content=content))
-        self.last_updated = datetime.now().isoformat()
-    
+        self.last_updated = utc_now_iso()
+
     def add_intermediate_response(self, content: str) -> None:
-        """Add an intermediate response for streaming."""
+        """Record a progress status message for SSE streaming."""
         self.intermediate_responses.append(content)
-        self.last_updated = datetime.now().isoformat()
-    
+        self.last_updated = utc_now_iso()
+
     def set_final_response(self, content: str) -> None:
-        """Set the final response."""
+        """Record the completed task output."""
         self.final_response = content
-        self.last_updated = datetime.now().isoformat()
-    
+        self.last_updated = utc_now_iso()
+
     def set_error(self, error: str) -> None:
-        """Set an error message."""
+        """Transition the task into the failed state with an error message."""
         self.error = error
         self.task_state = "failed"
-        self.last_updated = datetime.now().isoformat()
-    
+        self.last_updated = utc_now_iso()
+
     def get_conversation_history(self) -> str:
-        """Get the conversation history as a string."""
-        return "\n".join([f"{msg.role}: {msg.content}" for msg in self.messages])
-    
+        """Render conversation history as plain text."""
+        return "\n".join(f"{msg.role}: {msg.content}" for msg in self.messages)
+
     def get_last_user_message(self) -> Optional[str]:
-        """Get the last user message."""
+        """Return the most recent user message content, if any."""
         for msg in reversed(self.messages):
             if msg.role == "user":
                 return msg.content
         return None
-    
+
     def get_last_assistant_message(self) -> Optional[str]:
-        """Get the last assistant message."""
+        """Return the most recent assistant message content, if any."""
         for msg in reversed(self.messages):
             if msg.role == "assistant":
                 return msg.content

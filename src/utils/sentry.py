@@ -1,68 +1,80 @@
-"""
-Sentry integration for error monitoring.
-"""
+"""Optional Sentry integration compatible with sentry-sdk v2 and v3."""
 
+from __future__ import annotations
+
+import logging
 import os
+from typing import Any, Dict, Optional
+
 import sentry_sdk
-from dotenv import load_dotenv
+from sentry_sdk import consts as sentry_consts
 
-# Load environment variables
-load_dotenv()
+from ..config import load_environment
+
+logger = logging.getLogger(__name__)
 
 
-def initialize_sentry():
-    """Initialize Sentry SDK for error monitoring."""
-    # Get Sentry configuration from environment variables
-    dsn = os.getenv("SENTRY_DSN")
-    traces_sample_rate = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "1.0"))
-    profiles_sample_rate = float(os.getenv("SENTRY_PROFILES_SAMPLE_RATE", "1.0"))
-    send_default_pii = os.getenv("SENTRY_SEND_DEFAULT_PII", "true").lower() == "true"
-    
-    # Initialize Sentry SDK
-    if dsn:
-        sentry_sdk.init(
-            dsn=dsn,
-            # Add request headers and IP for users
-            send_default_pii=send_default_pii,
-            # Set traces_sample_rate for tracing
-            traces_sample_rate=traces_sample_rate,
-            # Set profiles_sample_rate for profiling
-            profiles_sample_rate=profiles_sample_rate,
-            # Add release information
-            release=os.getenv("AGENT_VERSION", "1.0.0"),
-            # Add environment information
-            environment=os.getenv("ENVIRONMENT", "development"),
+def initialize_sentry() -> bool:
+    """Initialize Sentry SDK when a valid SENTRY_DSN is configured."""
+    load_environment()
+    dsn = (os.getenv("SENTRY_DSN") or "").strip()
+    if not dsn or dsn.startswith("your_"):
+        return False
+
+    supported_options = set(getattr(sentry_consts, "DEFAULT_OPTIONS", {}).keys())
+    traces_sample_rate = float(os.getenv("SENTRY_TRACES_SAMPLE_RATE", "0.2"))
+    profile_rate = float(
+        os.getenv(
+            "SENTRY_PROFILE_SESSION_SAMPLE_RATE",
+            os.getenv("SENTRY_PROFILES_SAMPLE_RATE", "0.0"),
         )
-        
-        # Set user information if available
-        if send_default_pii:
-            sentry_sdk.set_user({"id": "system", "username": "system"})
-        
+    )
+
+    init_kwargs: Dict[str, Any] = {
+        "dsn": dsn,
+        "traces_sample_rate": traces_sample_rate,
+        "release": os.getenv("AGENT_VERSION", "2.0.0"),
+        "environment": os.getenv("ENVIRONMENT", "development"),
+    }
+
+    if "profile_session_sample_rate" in supported_options:
+        init_kwargs["profile_session_sample_rate"] = profile_rate
+    elif "profiles_sample_rate" in supported_options:
+        init_kwargs["profiles_sample_rate"] = profile_rate
+
+    if "send_default_pii" in supported_options:
+        init_kwargs["send_default_pii"] = (
+            os.getenv("SENTRY_SEND_DEFAULT_PII", "false").lower() == "true"
+        )
+
+    try:
+        sentry_sdk.init(**init_kwargs)
         return True
-    
-    return False
+    except Exception as exc:
+        logger.warning("Failed to initialize Sentry monitoring: %s", exc)
+        return False
 
 
-def capture_exception(exception, **kwargs):
-    """Capture an exception and send it to Sentry."""
+def capture_exception(exception: BaseException, **kwargs: Any) -> Optional[str]:
+    """Capture an exception with Sentry if initialized."""
     return sentry_sdk.capture_exception(exception, **kwargs)
 
 
-def capture_message(message, level="info", **kwargs):
-    """Capture a message and send it to Sentry."""
+def capture_message(message: str, level: str = "info", **kwargs: Any) -> Optional[str]:
+    """Capture a message with Sentry if initialized."""
     return sentry_sdk.capture_message(message, level=level, **kwargs)
 
 
-def set_user(user_info):
-    """Set user information for Sentry events."""
-    return sentry_sdk.set_user(user_info)
+def set_user(user_info: Optional[Dict[str, Any]]) -> None:
+    """Attach user metadata to the active Sentry scope."""
+    sentry_sdk.set_user(user_info)
 
 
-def set_tag(key, value):
-    """Set a tag for Sentry events."""
-    return sentry_sdk.set_tag(key, value)
+def set_tag(key: str, value: Any) -> None:
+    """Attach a key/value tag to the active Sentry scope."""
+    sentry_sdk.set_tag(key, value)
 
 
-def set_context(name, context):
-    """Set context for Sentry events."""
-    return sentry_sdk.set_context(name, context)
+def set_context(name: str, context: Dict[str, Any]) -> None:
+    """Attach structured context to the active Sentry scope."""
+    sentry_sdk.set_context(name, context)

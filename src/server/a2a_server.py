@@ -1,48 +1,76 @@
-"""
-A2A server implementation.
-"""
+"""FastAPI implementation of an Agent2Agent (A2A) JSON-RPC 2.0 and SSE server."""
 
-import os
+from __future__ import annotations
+
 import json
-import asyncio
-import uuid
-import traceback
-from typing import Dict, List, Optional, Any, Union, AsyncGenerator
-from datetime import datetime
-from dotenv import load_dotenv
+import logging
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException, Request, Depends
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
 
-# Import Sentry utilities
-from ..utils.sentry import capture_exception, capture_message, set_tag, set_context
-
+from ..agent import AgentState, agent_graph
+from ..config import get_settings
+from ..utils.sentry import capture_exception, set_context
 from .a2a_models import (
-    AgentCard, AgentCapabilities, AgentSkill, AgentProvider,
-    Task, TaskStatus, Artifact, Part, Message,
-    JSONRPCRequest, JSONRPCResponse, JSONRPCError,
-    TaskIdParams, TaskQueryParams, TaskSendParams
+    AgentCapabilities,
+    AgentCard,
+    AgentProvider,
+    AgentSkill,
+    Artifact,
+    JSONRPCError,
+    JSONRPCRequest,
+    JSONRPCResponse,
+    Message,
+    Part,
+    Task,
+    TaskArtifactUpdateEvent,
+    TaskIdParams,
+    TaskQueryParams,
+    TaskSendParams,
+    TaskStatus,
+    TaskStatusUpdateEvent,
+    utc_now_iso,
 )
 
-from ..agent import agent_graph, AgentState
+logger = logging.getLogger(__name__)
 
-# Load environment variables
-load_dotenv()
+# Standard JSON-RPC 2.0 & A2A error codes
+ERR_PARSE_ERROR = -32700
+ERR_INVALID_REQUEST = -32600
+ERR_METHOD_NOT_FOUND = -32601
+ERR_INVALID_PARAMS = -32602
+ERR_INTERNAL_ERROR = -32603
+ERR_TASK_NOT_FOUND = -32001
+ERR_SESSION_NOT_FOUND = -32002
 
-# Session storage
-sessions: Dict[str, Dict[str, AgentState]] = {}
+
+class A2AProtocolError(Exception):
+    """Structured A2A JSON-RPC protocol error."""
+
+    def __init__(self, code: int, message: str, data: Optional[Any] = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.data = data
 
 
 class A2AServer:
-    """A2A server implementation."""
+    """Agent2Agent protocol server backed by FastAPI and LangGraph."""
 
-    def __init__(self):
-        """Initialize the A2A server."""
-        self.app = FastAPI(title="A2A LangGraph Server")
+    def __init__(self, graph: Any = None) -> None:
+        self.graph = graph if graph is not None else agent_graph
+        self.sessions: Dict[str, Dict[str, AgentState]] = {}
+        self.task_index: Dict[str, str] = {}
 
-        # Add CORS middleware
+        self.app = FastAPI(
+            title="A2A LangGraph Server",
+            version=get_settings().agent_version,
+            description="Agent2Agent (A2A) JSON-RPC 2.0 + SSE server powered by LangGraph",
+        )
         self.app.add_middleware(
             CORSMiddleware,
             allow_origins=["*"],
@@ -51,368 +79,460 @@ class A2AServer:
             allow_headers=["*"],
         )
 
-        # Register routes
+        # Well-known A2A discovery endpoints (v0.3 & v1.0) + health + JSON-RPC endpoint
+        self.app.get("/.well-known/agent.json")(self.handle_well_known_card)
+        self.app.get("/.well-known/agent-card.json")(self.handle_well_known_card)
+        self.app.get("/health")(self.handle_health)
         self.app.post("/")(self.handle_jsonrpc)
 
-    async def handle_jsonrpc(self, request: Request) -> JSONResponse:
-        """Handle JSON-RPC requests."""
-        try:
-            # Parse request
-            data = await request.json()
-            jsonrpc_request = JSONRPCRequest(**data)
+    async def handle_well_known_card(self) -> JSONResponse:
+        """Serve the Agent Card via standard HTTP GET discovery."""
+        return JSONResponse(content=self.get_agent_card().model_dump(exclude_none=True))
 
-            # Route to appropriate handler
-            if jsonrpc_request.method == "agent/getCard":
-                result = self.get_agent_card()
-                return JSONResponse(
-                    content=JSONRPCResponse(
-                        jsonrpc="2.0",
-                        id=jsonrpc_request.id,
-                        result=result
-                    ).dict(exclude_none=True)
-                )
-
-            elif jsonrpc_request.method == "tasks/send":
-                params = TaskSendParams(**jsonrpc_request.params)
-                result = await self.process_task(params)
-                return JSONResponse(
-                    content=JSONRPCResponse(
-                        jsonrpc="2.0",
-                        id=jsonrpc_request.id,
-                        result=result
-                    ).dict(exclude_none=True)
-                )
-
-            elif jsonrpc_request.method == "tasks/sendSubscribe":
-                params = TaskSendParams(**jsonrpc_request.params)
-                return EventSourceResponse(self.stream_task(params, jsonrpc_request.id))
-
-            elif jsonrpc_request.method == "tasks/get":
-                params = TaskQueryParams(**jsonrpc_request.params)
-                result = self.get_task(params)
-                return JSONResponse(
-                    content=JSONRPCResponse(
-                        jsonrpc="2.0",
-                        id=jsonrpc_request.id,
-                        result=result
-                    ).dict(exclude_none=True)
-                )
-
-            elif jsonrpc_request.method == "tasks/cancel":
-                params = TaskIdParams(**jsonrpc_request.params)
-                result = self.cancel_task(params)
-                return JSONResponse(
-                    content=JSONRPCResponse(
-                        jsonrpc="2.0",
-                        id=jsonrpc_request.id,
-                        result=result
-                    ).dict(exclude_none=True)
-                )
-
-            else:
-                # Method not found
-                return JSONResponse(
-                    content=JSONRPCResponse(
-                        jsonrpc="2.0",
-                        id=jsonrpc_request.id,
-                        error=JSONRPCError(
-                            code=-32601,
-                            message="Method not found",
-                            data={"method": jsonrpc_request.method}
-                        ).dict(exclude_none=True)
-                    ).dict(exclude_none=True),
-                    status_code=404
-                )
-
-        except Exception as e:
-            # Capture exception with Sentry
-            error_id = capture_exception(e)
-
-            # Log error details
-            error_details = {
-                "error": str(e),
-                "traceback": traceback.format_exc(),
-                "error_id": error_id
+    async def handle_health(self) -> JSONResponse:
+        """Return runtime readiness and active provider info."""
+        settings = get_settings()
+        return JSONResponse(
+            content={
+                "status": "ok",
+                "agent": settings.agent_name,
+                "version": settings.agent_version,
+                "llm_provider": settings.llm_provider or "unconfigured",
+                "active_model": (
+                    settings.gemini_model
+                    if settings.llm_provider == "google"
+                    else settings.openai_model
+                    if settings.llm_provider == "openai"
+                    else None
+                ),
             }
+        )
 
-            # Set context for Sentry
-            set_context("request", {
-                "method": getattr(jsonrpc_request, "method", "unknown"),
-                "id": getattr(jsonrpc_request, "id", "unknown")
-            })
+    async def handle_jsonrpc(self, request: Request):
+        """Dispatch incoming A2A JSON-RPC 2.0 requests."""
+        request_id: Any = None
+        method_name = "unknown"
 
-            # Log error message
-            print(f"Error processing request: {str(e)}")
+        try:
+            raw_body = await request.body()
+            try:
+                data = json.loads(raw_body)
+            except json.JSONDecodeError as exc:
+                return self._error_response(
+                    None,
+                    ERR_PARSE_ERROR,
+                    "Invalid JSON payload",
+                    {"detail": str(exc)},
+                    status_code=400,
+                )
 
-            # Internal error
-            return JSONResponse(
-                content=JSONRPCResponse(
-                    jsonrpc="2.0",
-                    id=getattr(jsonrpc_request, "id", None),
-                    error=JSONRPCError(
-                        code=-32603,
-                        message="Internal error",
-                        data={
-                            "error": str(e),
-                            "error_id": error_id
-                        }
-                    ).dict(exclude_none=True)
-                ).dict(exclude_none=True),
-                status_code=500
+            try:
+                rpc_req = JSONRPCRequest.model_validate(data)
+            except ValidationError as exc:
+                request_id = data.get("id") if isinstance(data, dict) else None
+                return self._error_response(
+                    request_id,
+                    ERR_INVALID_REQUEST,
+                    "Invalid JSON-RPC 2.0 request",
+                    {"errors": exc.errors()},
+                    status_code=400,
+                )
+
+            request_id = rpc_req.id
+            method_name = rpc_req.method
+            params_dict = rpc_req.params or {}
+
+            if method_name == "agent/getCard":
+                return self._result_response(request_id, self.get_agent_card())
+
+            if method_name in {"tasks/send", "message/send"}:
+                params = self._validate_params(TaskSendParams, params_dict)
+                task = await self.process_task(params)
+                return self._result_response(request_id, task)
+
+            if method_name in {"tasks/sendSubscribe", "message/stream"}:
+                params = self._validate_params(TaskSendParams, params_dict)
+                return EventSourceResponse(self.stream_task(params, request_id))
+
+            if method_name == "tasks/get":
+                params = self._validate_params(TaskQueryParams, params_dict)
+                task = self.get_task(params)
+                return self._result_response(request_id, task)
+
+            if method_name == "tasks/cancel":
+                params = self._validate_params(TaskIdParams, params_dict)
+                task = self.cancel_task(params)
+                return self._result_response(request_id, task)
+
+            return self._error_response(
+                request_id,
+                ERR_METHOD_NOT_FOUND,
+                f"Method '{method_name}' not found",
+                {"method": method_name},
+                status_code=404,
             )
 
+        except A2AProtocolError as exc:
+            return self._error_response(request_id, exc.code, exc.message, exc.data)
+
+        except Exception as exc:
+            error_id = capture_exception(exc)
+            set_context("jsonrpc_request", {"method": method_name, "id": request_id})
+            logger.exception("Unhandled exception while processing JSON-RPC method '%s'", method_name)
+            return self._error_response(
+                request_id,
+                ERR_INTERNAL_ERROR,
+                "Internal server error",
+                {"error": str(exc), "error_id": error_id},
+                status_code=500,
+            )
+
+    @staticmethod
+    def _validate_params(model_cls: Any, params_dict: Dict[str, Any]) -> Any:
+        try:
+            return model_cls.model_validate(params_dict)
+        except ValidationError as exc:
+            raise A2AProtocolError(
+                ERR_INVALID_PARAMS,
+                f"Invalid parameters for {model_cls.__name__}",
+                {"errors": json.loads(exc.json())},
+            ) from exc
+
+    @staticmethod
+    def _result_response(request_id: Any, result: Any) -> JSONResponse:
+        envelope = JSONRPCResponse(id=request_id, result=result)
+        return JSONResponse(content=envelope.model_dump(exclude_none=True))
+
+    @staticmethod
+    def _error_response(
+        request_id: Any,
+        code: int,
+        message: str,
+        data: Optional[Any] = None,
+        status_code: int = 200,
+    ) -> JSONResponse:
+        envelope = JSONRPCResponse(
+            id=request_id,
+            error=JSONRPCError(code=code, message=message, data=data),
+        )
+        return JSONResponse(
+            content=envelope.model_dump(exclude_none=True),
+            status_code=status_code,
+        )
+
     def get_agent_card(self) -> AgentCard:
-        """Get the agent card."""
+        """Build the public A2A AgentCard from current configuration."""
+        settings = get_settings()
         return AgentCard(
-            name=os.getenv("AGENT_NAME", "LangGraph A2A Agent"),
-            description=os.getenv("AGENT_DESCRIPTION", "A demo implementation of an A2A agent using LangGraph"),
-            url=f"http://{os.getenv('SERVER_HOST', 'localhost')}:{os.getenv('SERVER_PORT', '10000')}",
+            name=settings.agent_name,
+            description=settings.agent_description,
+            url=settings.agent_url,
             provider=AgentProvider(
-                organization="LangGraph Demo",
-                url="https://github.com/HarleyCoops/Agent2Agent"
+                organization="Agent2Agent LangGraph Reference",
+                url="https://github.com/HarleyCoops/Agent2Agent",
             ),
-            version=os.getenv("AGENT_VERSION", "1.0.0"),
+            version=settings.agent_version,
+            documentationUrl="https://github.com/HarleyCoops/Agent2Agent#readme",
             capabilities=AgentCapabilities(
                 streaming=True,
                 pushNotifications=False,
-                stateTransitionHistory=False
+                stateTransitionHistory=False,
             ),
+            defaultInputModes=["text", "text/plain"],
+            defaultOutputModes=["text", "text/plain"],
             skills=[
                 AgentSkill(
                     id="currency_conversion",
                     name="Currency Conversion",
-                    description="Convert between different currencies",
+                    description="Convert monetary amounts across ISO-4217 currencies using live ECB rates with offline fallback.",
+                    tags=["finance", "currency", "fx"],
                     examples=[
                         "Convert 100 USD to EUR",
-                        "How much is 50 GBP in JPY?"
-                    ]
+                        "How much is 50 GBP in JPY?",
+                    ],
+                    inputModes=["text", "text/plain"],
+                    outputModes=["text", "text/plain"],
                 ),
                 AgentSkill(
                     id="weather_information",
                     name="Weather Information",
-                    description="Get weather information for a location",
+                    description="Retrieve current weather conditions, temperature, humidity, and wind speed for global cities.",
+                    tags=["weather", "forecast", "meteorology"],
                     examples=[
                         "What's the weather like in London?",
-                        "Weather forecast for New York tomorrow"
-                    ]
-                )
-            ]
+                        "Weather report for Tokyo",
+                    ],
+                    inputModes=["text", "text/plain"],
+                    outputModes=["text", "text/plain"],
+                ),
+            ],
         )
-
-    def get_or_create_session(self, session_id: str) -> Dict[str, AgentState]:
-        """Get or create a session."""
-        if session_id not in sessions:
-            sessions[session_id] = {}
-        return sessions[session_id]
 
     def get_or_create_task_state(self, session_id: str, task_id: str) -> AgentState:
-        """Get or create a task state."""
-        session = self.get_or_create_session(session_id)
+        """Retrieve existing task state or initialize a new one inside the session."""
+        session = self.sessions.setdefault(session_id, {})
         if task_id not in session:
             session[task_id] = AgentState()
+        self.task_index[task_id] = session_id
         return session[task_id]
 
-    async def process_task(self, params: TaskSendParams) -> Task:
-        """Process a task."""
-        # Get or create task state
-        state = self.get_or_create_task_state(params.sessionId, params.id)
+    def _lookup_task_state(
+        self, task_id: str, session_id: Optional[str] = None
+    ) -> Tuple[str, AgentState]:
+        """Locate a stored task by (session_id, task_id) or by task_id alone."""
+        if session_id is not None:
+            if session_id not in self.sessions:
+                raise A2AProtocolError(
+                    ERR_SESSION_NOT_FOUND,
+                    f"Session '{session_id}' not found",
+                    {"sessionId": session_id},
+                )
+            if task_id not in self.sessions[session_id]:
+                raise A2AProtocolError(
+                    ERR_TASK_NOT_FOUND,
+                    f"Task '{task_id}' not found in session '{session_id}'",
+                    {"id": task_id, "sessionId": session_id},
+                )
+            return session_id, self.sessions[session_id][task_id]
 
-        # Add user message to state
-        user_content = next((part.text for part in params.message.parts if part.type == "text"), "")
-        state.add_user_message(user_content)
+        indexed_session = self.task_index.get(task_id)
+        if indexed_session and task_id in self.sessions.get(indexed_session, {}):
+            return indexed_session, self.sessions[indexed_session][task_id]
 
-        # Run the graph
-        result = await agent_graph.ainvoke(state)
-
-        # Convert result to A2A Task
-        task = Task(
-            id=params.id,
-            status=TaskStatus(
-                state=result.task_state,
-                timestamp=datetime.now().isoformat()
-            ),
-            history=[]
+        raise A2AProtocolError(
+            ERR_TASK_NOT_FOUND,
+            f"Task '{task_id}' not found",
+            {"id": task_id},
         )
 
-        # If completed, add artifacts
-        if result.task_state == "completed" and result.final_response:
-            task.artifacts = [
+    @staticmethod
+    def _extract_user_text(message: Message) -> str:
+        texts = [
+            part.text.strip()
+            for part in message.parts
+            if part.type == "text" and part.text and part.text.strip()
+        ]
+        return "\n".join(texts)
+
+    @staticmethod
+    def _build_history(
+        state: AgentState,
+        include_history: bool = False,
+        history_length: Optional[int] = None,
+    ) -> List[Message]:
+        if not include_history and not history_length:
+            return []
+        source_messages = state.messages
+        if history_length is not None and history_length >= 0:
+            source_messages = source_messages[-history_length:] if history_length > 0 else []
+        return [
+            Message(
+                role="user" if m.role == "user" else "agent",
+                parts=[Part(type="text", text=m.content)],
+            )
+            for m in source_messages
+        ]
+
+    def _state_to_task(
+        self,
+        task_id: str,
+        session_id: str,
+        state: AgentState,
+        include_history: bool = False,
+        history_length: Optional[int] = None,
+    ) -> Task:
+        status_message: Optional[Message] = None
+        artifacts: Optional[List[Artifact]] = None
+
+        if state.task_state == "completed" and state.final_response:
+            artifacts = [
                 Artifact(
-                    parts=[Part(type="text", text=result.final_response)],
-                    index=0
+                    name="response",
+                    parts=[Part(type="text", text=state.final_response)],
+                    index=0,
+                    lastChunk=True,
                 )
             ]
-
-        # If input required, add message to status
-        if result.task_state == "input-required":
-            assistant_message = result.get_last_assistant_message()
-            if assistant_message:
-                task.status.message = Message(
+        elif state.task_state == "input-required":
+            assistant_msg = state.get_last_assistant_message()
+            if assistant_msg:
+                status_message = Message(
                     role="agent",
-                    parts=[Part(type="text", text=assistant_message)]
+                    parts=[Part(type="text", text=assistant_msg)],
                 )
+        elif state.task_state == "failed" and state.error:
+            status_message = Message(
+                role="agent",
+                parts=[Part(type="text", text=state.error)],
+            )
 
-        return task
+        return Task(
+            id=task_id,
+            sessionId=session_id,
+            status=TaskStatus(
+                state=state.task_state,
+                message=status_message,
+                timestamp=state.last_updated or utc_now_iso(),
+            ),
+            artifacts=artifacts,
+            history=self._build_history(
+                state, include_history=include_history, history_length=history_length
+            ),
+        )
 
-    async def stream_task(self, params: TaskSendParams, request_id: Any) -> AsyncGenerator[str, None]:
-        """Stream a task."""
-        # Get or create task state
+    async def process_task(self, params: TaskSendParams) -> Task:
+        """Execute a synchronous A2A task transition through the LangGraph workflow."""
         state = self.get_or_create_task_state(params.sessionId, params.id)
+        if state.task_state == "canceled":
+            return self._state_to_task(
+                params.id,
+                params.sessionId,
+                state,
+                history_length=params.historyLength,
+            )
 
-        # Add user message to state
-        user_content = next((part.text for part in params.message.parts if part.type == "text"), "")
-        state.add_user_message(user_content)
+        user_text = self._extract_user_text(params.message)
+        state.add_user_message(user_text)
 
-        # Initial working state
-        yield self.format_sse_event(JSONRPCResponse(
-            jsonrpc="2.0",
-            id=request_id,
-            result=Task(
+        raw_result = await self.graph.ainvoke(state)
+        updated_state = AgentState.coerce(raw_result)
+        self.sessions[params.sessionId][params.id] = updated_state
+
+        return self._state_to_task(
+            params.id,
+            params.sessionId,
+            updated_state,
+            history_length=params.historyLength,
+        )
+
+    async def stream_task(
+        self, params: TaskSendParams, request_id: Any
+    ) -> AsyncGenerator[Dict[str, str], None]:
+        """Execute an A2A task with real-time Server-Sent Events (SSE) updates."""
+        state = self.get_or_create_task_state(params.sessionId, params.id)
+        if state.task_state == "canceled":
+            yield self._sse_payload(
+                request_id,
+                TaskStatusUpdateEvent(
+                    id=params.id,
+                    status=TaskStatus(state="canceled", timestamp=state.last_updated),
+                    final=True,
+                ),
+            )
+            return
+
+        user_text = self._extract_user_text(params.message)
+        state.add_user_message(user_text)
+
+        # 1. Emit initial working state event
+        yield self._sse_payload(
+            request_id,
+            TaskStatusUpdateEvent(
                 id=params.id,
                 status=TaskStatus(
                     state="working",
                     message=Message(
                         role="agent",
-                        parts=[Part(type="text", text="Processing your request...")]
+                        parts=[Part(type="text", text="Processing your request...")],
                     ),
-                    timestamp=datetime.now().isoformat()
                 ),
-                final=False
-            )
-        ).dict(exclude_none=True))
+                final=False,
+            ),
+        )
 
-        # Run the graph with streaming
-        async for intermediate_state in agent_graph.astream(state):
-            # Yield intermediate updates if available
-            if intermediate_state.intermediate_responses:
-                latest_response = intermediate_state.intermediate_responses[-1]
-                yield self.format_sse_event(JSONRPCResponse(
-                    jsonrpc="2.0",
-                    id=request_id,
-                    result=Task(
-                        id=params.id,
-                        status=TaskStatus(
-                            state="working",
-                            message=Message(
-                                role="agent",
-                                parts=[Part(type="text", text=latest_response)]
+        emitted_count = 0
+        latest_state = state
+
+        try:
+            async for snapshot in self.graph.astream(state, stream_mode="values"):
+                latest_state = AgentState.coerce(snapshot)
+                self.sessions[params.sessionId][params.id] = latest_state
+
+                new_messages = latest_state.intermediate_responses[emitted_count:]
+                for progress_text in new_messages:
+                    emitted_count += 1
+                    yield self._sse_payload(
+                        request_id,
+                        TaskStatusUpdateEvent(
+                            id=params.id,
+                            status=TaskStatus(
+                                state="working",
+                                message=Message(
+                                    role="agent",
+                                    parts=[Part(type="text", text=progress_text)],
+                                ),
                             ),
-                            timestamp=datetime.now().isoformat()
+                            final=False,
                         ),
-                        final=False
                     )
-                ).dict(exclude_none=True))
-                await asyncio.sleep(0.5)  # Add a small delay for better streaming experience
+        except Exception as exc:
+            latest_state.set_error(f"Streaming execution error: {exc}")
+            self.sessions[params.sessionId][params.id] = latest_state
 
-        # Get final state
-        final_state = sessions[params.sessionId][params.id]
-
-        # If completed, yield artifact
-        if final_state.task_state == "completed" and final_state.final_response:
-            yield self.format_sse_event(JSONRPCResponse(
-                jsonrpc="2.0",
-                id=request_id,
-                result=Task(
+        # 2. Emit artifact event if task completed with output
+        if latest_state.task_state == "completed" and latest_state.final_response:
+            yield self._sse_payload(
+                request_id,
+                TaskArtifactUpdateEvent(
                     id=params.id,
                     artifact=Artifact(
-                        parts=[Part(type="text", text=final_state.final_response)],
+                        name="response",
+                        parts=[Part(type="text", text=latest_state.final_response)],
                         index=0,
-                        append=False
-                    )
-                )
-            ).dict(exclude_none=True))
+                        append=False,
+                        lastChunk=True,
+                    ),
+                ),
+            )
 
-        # Yield final completion
-        yield self.format_sse_event(JSONRPCResponse(
-            jsonrpc="2.0",
-            id=request_id,
-            result=Task(
+        # 3. Emit terminal status event (completed, input-required, or failed)
+        final_message: Optional[Message] = None
+        if latest_state.task_state == "input-required":
+            prompt_text = latest_state.get_last_assistant_message()
+            if prompt_text:
+                final_message = Message(
+                    role="agent",
+                    parts=[Part(type="text", text=prompt_text)],
+                )
+        elif latest_state.task_state == "failed" and latest_state.error:
+            final_message = Message(
+                role="agent",
+                parts=[Part(type="text", text=latest_state.error)],
+            )
+
+        yield self._sse_payload(
+            request_id,
+            TaskStatusUpdateEvent(
                 id=params.id,
                 status=TaskStatus(
-                    state=final_state.task_state,
-                    timestamp=datetime.now().isoformat()
+                    state=latest_state.task_state,
+                    message=final_message,
+                    timestamp=latest_state.last_updated or utc_now_iso(),
                 ),
-                final=True
-            )
-        ).dict(exclude_none=True))
+                final=True,
+            ),
+        )
 
     def get_task(self, params: TaskQueryParams) -> Task:
-        """Get a task."""
-        # Check if session exists
-        if params.sessionId not in sessions:
-            raise HTTPException(status_code=404, detail="Session not found")
-
-        # Check if task exists
-        if params.id not in sessions[params.sessionId]:
-            raise HTTPException(status_code=404, detail="Task not found")
-
-        # Get task state
-        state = sessions[params.sessionId][params.id]
-
-        # Convert state to A2A Task
-        task = Task(
-            id=params.id,
-            status=TaskStatus(
-                state=state.task_state,
-                timestamp=state.last_updated
-            ),
-            history=[]
+        """Retrieve current status, artifacts, and optional history for a task."""
+        resolved_session, state = self._lookup_task_state(params.id, params.sessionId)
+        return self._state_to_task(
+            params.id,
+            resolved_session,
+            state,
+            include_history=bool(params.includeHistory),
+            history_length=params.historyLength,
         )
-
-        # If completed, add artifacts
-        if state.task_state == "completed" and state.final_response:
-            task.artifacts = [
-                Artifact(
-                    parts=[Part(type="text", text=state.final_response)],
-                    index=0
-                )
-            ]
-
-        # If input required, add message to status
-        if state.task_state == "input-required":
-            assistant_message = state.get_last_assistant_message()
-            if assistant_message:
-                task.status.message = Message(
-                    role="agent",
-                    parts=[Part(type="text", text=assistant_message)]
-                )
-
-        return task
 
     def cancel_task(self, params: TaskIdParams) -> Task:
-        """Cancel a task."""
-        # Check if session exists
-        if params.sessionId not in sessions:
-            raise HTTPException(status_code=404, detail="Session not found")
-
-        # Check if task exists
-        if params.id not in sessions[params.sessionId]:
-            raise HTTPException(status_code=404, detail="Task not found")
-
-        # Get task state
-        state = sessions[params.sessionId][params.id]
-
-        # Update task state
+        """Transition a task to the canceled terminal state."""
+        resolved_session, state = self._lookup_task_state(params.id, params.sessionId)
         state.task_state = "canceled"
-        state.last_updated = datetime.now().isoformat()
-
-        # Convert state to A2A Task
-        task = Task(
-            id=params.id,
-            status=TaskStatus(
-                state="canceled",
-                timestamp=state.last_updated
-            ),
-            history=[]
-        )
-
-        return task
+        state.last_updated = utc_now_iso()
+        return self._state_to_task(params.id, resolved_session, state)
 
     @staticmethod
-    def format_sse_event(data: Any) -> str:
-        """Format data for SSE."""
-        if isinstance(data, dict):
-            json_data = json.dumps(data)
-        else:
-            json_data = json.dumps(data, default=lambda o: o.dict() if hasattr(o, "dict") else str(o))
-        return f"data: {json_data}\n\n"
+    def _sse_payload(request_id: Any, event_model: Any) -> Dict[str, str]:
+        """Serialize a JSON-RPC response dict for sse-starlette EventSourceResponse."""
+        envelope = JSONRPCResponse(id=request_id, result=event_model)
+        return {"data": json.dumps(envelope.model_dump(exclude_none=True))}
