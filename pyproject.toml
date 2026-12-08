@@ -4,23 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent2agent-langgraph"
-version = "2.0.0"
-description = "Reference implementation and multi-framework showcase of the Agent2Agent (A2A) protocol using LangGraph and FastAPI"
+version = "2.1.0"
+description = "Reference implementation of the Agent2Agent (A2A) protocol using LangGraph, FastAPI, and Gemini/OpenAI CLI subscription logins"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [
     { name = "Harley Cooper", email = "christian.cooper.us@gmail.com" },
 ]
-keywords = ["a2a", "agent2agent", "langgraph", "multi-agent", "json-rpc", "sse", "fastapi"]
+keywords = ["a2a", "agent2agent", "langgraph", "gemini-cli", "codex-cli", "json-rpc", "sse", "fastapi"]
 dependencies = [
     "langchain>=1.5.2,<2.0.0",
     "langchain-core>=1.9.2,<2.0.0",
-    "langchain-openai>=1.8.8,<2.0.0",
-    "langchain-google-genai>=4.5.4,<5.0.0",
     "langgraph>=1.2.25,<2.0.0",
-    "google-genai>=3.8.0,<4.0.0",
-    "openai>=3.66.0,<4.0.0",
     "fastapi>=0.165.2,<1.0.0",
     "uvicorn>=0.56.0,<1.0.0",
     "pydantic>=2.14.4,<3.0.0",

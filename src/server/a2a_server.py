@@ -90,21 +90,19 @@ class A2AServer:
         return JSONResponse(content=self.get_agent_card().model_dump(exclude_none=True))
 
     async def handle_health(self) -> JSONResponse:
-        """Return runtime readiness and active provider info."""
+        """Return runtime readiness and active CLI subscription provider info."""
         settings = get_settings()
         return JSONResponse(
             content={
                 "status": "ok",
                 "agent": settings.agent_name,
                 "version": settings.agent_version,
-                "llm_provider": settings.llm_provider or "unconfigured",
-                "active_model": (
-                    settings.gemini_model
-                    if settings.llm_provider == "google"
-                    else settings.openai_model
-                    if settings.llm_provider == "openai"
-                    else None
-                ),
+                "auth_mode": "cli-subscription",
+                "llm_provider": settings.llm_provider,
+                "gemini_cli_available": bool(settings.gemini_cli_path),
+                "codex_cli_available": bool(settings.codex_cli_path),
+                "gemini_model": settings.gemini_model,
+                "openai_model": settings.openai_model or "cli-subscription-default",
             }
         )
 

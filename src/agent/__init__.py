@@ -1,14 +1,26 @@
 """LangGraph agent package exports."""
 
 from .graph import ExtractedTaskIntent, agent_graph, compile_agent_graph, create_agent_graph
-from .llm import MissingLLMConfigurationError, extract_text_content, get_chat_model
+from .llm import (
+    CLIExecutionError,
+    CodexCLIChatModel,
+    FallbackCLIChatModel,
+    GeminiCLIChatModel,
+    MissingLLMConfigurationError,
+    extract_text_content,
+    get_chat_model,
+)
 from .state import AgentState, Message
 from .tools import CurrencyConverter, WeatherService, convert_currency, get_weather
 
 __all__ = [
     "AgentState",
+    "CLIExecutionError",
+    "CodexCLIChatModel",
     "CurrencyConverter",
     "ExtractedTaskIntent",
+    "FallbackCLIChatModel",
+    "GeminiCLIChatModel",
     "Message",
     "MissingLLMConfigurationError",
     "WeatherService",

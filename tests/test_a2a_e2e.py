@@ -1,21 +1,26 @@
-"""Unit and end-to-end integration tests for the A2A LangGraph agent, server, and client."""
+"""Unit and end-to-end integration tests for CLI-subscription LLMs and the A2A LangGraph stack."""
 
 from __future__ import annotations
 
 import json
 import re
+import subprocess
+from pathlib import Path
 from typing import Any, List, Optional
 
 import httpx
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from src.agent import (
-    AgentState,
+    CLIExecutionError,
+    CodexCLIChatModel,
     CurrencyConverter,
     ExtractedTaskIntent,
+    FallbackCLIChatModel,
+    GeminiCLIChatModel,
     MissingLLMConfigurationError,
     WeatherService,
     compile_agent_graph,
@@ -23,7 +28,7 @@ from src.agent import (
     get_chat_model,
 )
 from src.client import A2AClient, A2AClientError
-from src.config import clean_api_key, get_settings
+from src.config import get_settings
 from src.server import A2AServer
 from src.utils.sentry import initialize_sentry
 
@@ -64,7 +69,6 @@ class DeterministicMockChatModel(BaseChatModel):
     def _parse_rule_based(text: str) -> ExtractedTaskIntent:
         lower = text.lower().strip()
 
-        # Full conversion pattern: "Convert 100 USD to EUR"
         full_fx = re.search(
             r"(\d+(?:\.\d+)?)\s*([a-z]{3})\s+(?:to|in|into)\s+([a-z]{3})", lower
         )
@@ -76,7 +80,6 @@ class DeterministicMockChatModel(BaseChatModel):
                 to_currency=full_fx.group(3).upper(),
             )
 
-        # Partial conversion pattern: "Convert 100 USD"
         partial_fx = re.search(r"convert\s+(\d+(?:\.\d+)?)\s*([a-z]{3})\b", lower)
         if partial_fx:
             return ExtractedTaskIntent(
@@ -85,7 +88,6 @@ class DeterministicMockChatModel(BaseChatModel):
                 from_currency=partial_fx.group(2).upper(),
             )
 
-        # Follow-up currency reply: "JPY" or "to JPY"
         followup_fx = re.fullmatch(r"(?:to\s+)?([a-z]{3})", lower)
         if followup_fx:
             return ExtractedTaskIntent(
@@ -93,7 +95,6 @@ class DeterministicMockChatModel(BaseChatModel):
                 to_currency=followup_fx.group(1).upper(),
             )
 
-        # Weather pattern: "weather in Tokyo"
         wx = re.search(r"weather(?:\s+like)?\s+(?:in|for)\s+([a-z\s]+?)(?:\?|$)", lower)
         if wx:
             return ExtractedTaskIntent(
@@ -132,31 +133,110 @@ def async_a2a_client(a2a_server: A2AServer) -> A2AClient:
 
 
 # -----------------------------------------------------------------------------
-# Configuration & LLM helper unit tests
+# CLI Subscription LLM & Config unit tests
 # -----------------------------------------------------------------------------
 
 
-def test_clean_api_key_rejects_placeholders() -> None:
-    assert clean_api_key(None) is None
-    assert clean_api_key("   ") is None
-    assert clean_api_key("your_openai_api_key_here") is None
-    assert clean_api_key("your_gemini_api_key_here") is None
-    assert clean_api_key("AIzaSyRealKey123") == "AIzaSyRealKey123"
-
-
-def test_provider_autodetection_and_missing_key_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GEMINI_API_KEY", "your_gemini_api_key_here")
-    monkeypatch.setenv("GOOGLE_API_KEY", "")
-    monkeypatch.setenv("OPENAI_API_KEY", "your_openai_api_key_here")
-    monkeypatch.setenv("LLM_PROVIDER", "")
+def test_cli_provider_detection_and_missing_cli_error(
+    monkeypatch: pytest.MonkeyPatch, mocker: Any
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "auto")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    mocker.patch("src.config.shutil.which", return_value=None)
 
     settings = get_settings()
-    assert settings.llm_provider is None
     assert settings.gemini_model == "gemini-4-hydrogen"
-    assert settings.openai_model == "gpt-6.2-sol"
+    assert settings.gemini_cli_path is None
+    assert settings.codex_cli_path is None
 
     with pytest.raises(MissingLLMConfigurationError):
         get_chat_model()
+
+
+def test_gemini_cli_chat_model_strips_api_keys_and_parses_json(
+    monkeypatch: pytest.MonkeyPatch, mocker: Any
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "should_be_stripped")
+    monkeypatch.setenv("GOOGLE_API_KEY", "should_be_stripped")
+    monkeypatch.setenv("OPENAI_API_KEY", "should_be_stripped")
+
+    captured_calls: list[dict[str, Any]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_calls.append({"cmd": cmd, "env": kwargs["env"], "input": kwargs["input"]})
+        stdout = "Loaded cached credentials.\n" + json.dumps(
+            {"response": "Hello from Gemini 4 subscription!", "stats": {}}
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+    mocker.patch("src.agent.llm.subprocess.run", side_effect=fake_run)
+
+    llm = GeminiCLIChatModel(cli_path="gemini.cmd", model="gemini-4-hydrogen")
+    reply = llm.invoke([HumanMessage(content="Say hello")])
+
+    assert extract_text_content(reply) == "Hello from Gemini 4 subscription!"
+    assert len(captured_calls) == 1
+    call = captured_calls[0]
+    assert "-m" in call["cmd"] and "gemini-4-hydrogen" in call["cmd"]
+    assert "GEMINI_API_KEY" not in call["env"]
+    assert "GOOGLE_API_KEY" not in call["env"]
+    assert "OPENAI_API_KEY" not in call["env"]
+
+
+def test_codex_cli_structured_output_strips_api_keys(
+    monkeypatch: pytest.MonkeyPatch, mocker: Any
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "should_be_stripped")
+    captured_envs: list[dict[str, str]] = []
+
+    def fake_codex_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_envs.append(kwargs["env"])
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text(
+            json.dumps(
+                {
+                    "task_type": "currency_conversion",
+                    "amount": 250.0,
+                    "from_currency": "USD",
+                    "to_currency": "EUR",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    mocker.patch("src.agent.llm.subprocess.run", side_effect=fake_codex_run)
+
+    llm = CodexCLIChatModel(cli_path="codex.cmd")
+    structured = llm.with_structured_output(ExtractedTaskIntent)
+    intent = structured.invoke([HumanMessage(content="Convert 250 USD to EUR")])
+
+    assert isinstance(intent, ExtractedTaskIntent)
+    assert intent.task_type == "currency_conversion"
+    assert intent.amount == 250.0
+    assert intent.from_currency == "USD"
+    assert intent.to_currency == "EUR"
+    assert "OPENAI_API_KEY" not in captured_envs[0]
+
+
+def test_fallback_cli_chat_model_fails_over_to_codex(mocker: Any) -> None:
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "gemini" in cmd[0]:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="ProjectIdRequiredError: workspace requires project"
+            )
+        out_idx = cmd.index("-o") + 1
+        Path(cmd[out_idx]).write_text("Answered by Codex CLI fallback", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    mocker.patch("src.agent.llm.subprocess.run", side_effect=fake_run)
+
+    model = FallbackCLIChatModel(
+        primary=GeminiCLIChatModel(cli_path="gemini.cmd", model="gemini-4-hydrogen"),
+        fallback=CodexCLIChatModel(cli_path="codex.cmd"),
+    )
+    reply = model.invoke([HumanMessage(content="Ping")])
+    assert extract_text_content(reply) == "Answered by Codex CLI fallback"
 
 
 def test_extract_text_content_handles_multimodal_and_thinking_blocks() -> None:
@@ -223,7 +303,7 @@ def test_weather_service_deterministic_offline() -> None:
 
 
 @pytest.mark.asyncio
-async def test_agent_card_discovery_endpoints(
+async def test_agent_card_discovery_and_cli_health_endpoints(
     a2a_server: A2AServer, async_a2a_client: A2AClient
 ) -> None:
     card = await async_a2a_client.aget_agent_card()
@@ -241,7 +321,10 @@ async def test_agent_card_discovery_endpoints(
 
         health = await raw_http.get("/health")
         assert health.status_code == 200
-        assert health.json()["status"] == "ok"
+        health_body = health.json()
+        assert health_body["status"] == "ok"
+        assert health_body["auth_mode"] == "cli-subscription"
+        assert health_body["gemini_model"] == "gemini-4-hydrogen"
 
 
 @pytest.mark.asyncio
@@ -269,7 +352,6 @@ async def test_single_turn_currency_and_weather_tasks(async_a2a_client: A2AClien
 async def test_multi_turn_input_required_lifecycle_and_history(
     async_a2a_client: A2AClient,
 ) -> None:
-    # Turn 1: missing target currency -> input-required
     turn1 = await async_a2a_client.asend_task(
         task_id="task-multi-1",
         session_id="sess-multi",
@@ -278,7 +360,6 @@ async def test_multi_turn_input_required_lifecycle_and_history(
     assert turn1["status"]["state"] == "input-required"
     assert "currency" in turn1["status"]["message"]["parts"][0]["text"].lower()
 
-    # Turn 2: supply missing target currency on the SAME task_id -> completed
     turn2 = await async_a2a_client.asend_task(
         task_id="task-multi-1",
         session_id="sess-multi",
@@ -287,10 +368,9 @@ async def test_multi_turn_input_required_lifecycle_and_history(
     assert turn2["status"]["state"] == "completed"
     assert "100 USD = 15340.00 JPY" in turn2["artifacts"][0]["parts"][0]["text"]
 
-    # Query task by id WITHOUT sessionId (official A2A tasks/get pattern) + includeHistory
     fetched = await async_a2a_client.aget_task("task-multi-1", include_history=True)
     assert fetched["status"]["state"] == "completed"
-    assert len(fetched["history"]) == 4  # user, agent question, user follow-up, agent answer
+    assert len(fetched["history"]) == 4
 
 
 @pytest.mark.asyncio
@@ -304,16 +384,13 @@ async def test_sse_streaming_lifecycle(async_a2a_client: A2AClient) -> None:
         events.append(event)
 
     assert len(events) >= 3
-    # First event: working status
     assert events[0]["status"]["state"] == "working"
     assert events[0]["final"] is False
 
-    # Artifact update event present
     artifact_events = [e for e in events if "artifact" in e]
     assert len(artifact_events) == 1
     assert "50 USD = 39.00 GBP" in artifact_events[0]["artifact"]["parts"][0]["text"]
 
-    # Final event: completed with final=True
     assert events[-1]["status"]["state"] == "completed"
     assert events[-1]["final"] is True
 
@@ -322,7 +399,6 @@ async def test_sse_streaming_lifecycle(async_a2a_client: A2AClient) -> None:
 async def test_a2a_v1_message_send_and_task_cancellation(
     a2a_server: A2AServer, async_a2a_client: A2AClient
 ) -> None:
-    # Test A2A v1.0 message/send alias with 'kind': 'text' and 'contextId'
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=a2a_server.app), base_url="http://testserver"
     ) as raw_http:
@@ -347,7 +423,6 @@ async def test_a2a_v1_message_send_and_task_cancellation(
         assert v1_body["result"]["id"] == "task-v1-1"
         assert v1_body["result"]["status"]["state"] == "completed"
 
-    # Cancel task and verify canceled state
     canceled = await async_a2a_client.acancel_task("task-v1-1")
     assert canceled["status"]["state"] == "canceled"
 
