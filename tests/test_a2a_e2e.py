@@ -326,6 +326,10 @@ async def test_agent_card_discovery_and_cli_health_endpoints(
         assert health_body["auth_mode"] == "cli-subscription"
         assert health_body["gemini_model"] == "gemini-4-hydrogen"
 
+        ui_resp = await raw_http.get("/ui")
+        assert ui_resp.status_code == 200
+        assert "Live Visual Pipeline Studio" in ui_resp.text
+
 
 @pytest.mark.asyncio
 async def test_single_turn_currency_and_weather_tasks(async_a2a_client: A2AClient) -> None:

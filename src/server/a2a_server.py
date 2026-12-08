@@ -8,7 +8,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import ValidationError
 from sse_starlette.sse import EventSourceResponse
 
@@ -35,6 +35,7 @@ from .a2a_models import (
     TaskStatusUpdateEvent,
     utc_now_iso,
 )
+from .ui import VISUAL_STUDIO_HTML
 
 logger = logging.getLogger(__name__)
 
@@ -79,11 +80,16 @@ class A2AServer:
             allow_headers=["*"],
         )
 
-        # Well-known A2A discovery endpoints (v0.3 & v1.0) + health + JSON-RPC endpoint
+        # Well-known A2A discovery endpoints (v0.3 & v1.0) + visual studio UI + health + JSON-RPC endpoint
         self.app.get("/.well-known/agent.json")(self.handle_well_known_card)
         self.app.get("/.well-known/agent-card.json")(self.handle_well_known_card)
         self.app.get("/health")(self.handle_health)
+        self.app.get("/ui")(self.handle_visual_ui)
         self.app.post("/")(self.handle_jsonrpc)
+
+    async def handle_visual_ui(self) -> HTMLResponse:
+        """Serve the interactive browser Visual Pipeline Studio."""
+        return HTMLResponse(content=VISUAL_STUDIO_HTML)
 
     async def handle_well_known_card(self) -> JSONResponse:
         """Serve the Agent Card via standard HTTP GET discovery."""

@@ -181,6 +181,7 @@ a2a-demo --mode server --host localhost --port 10000
 ```
 
 Endpoints exposed:
+- `GET  http://localhost:10000/ui` — **Interactive Browser Visual Pipeline Studio** (live chat + 5-stage pipeline visualizer + real-time JSON-RPC/SSE wire inspector)
 - `GET  http://localhost:10000/.well-known/agent-card.json` — Standard A2A v1.0 Agent Card discovery
 - `GET  http://localhost:10000/.well-known/agent.json` — A2A v0.3 Agent Card discovery
 - `GET  http://localhost:10000/health` — Readiness & detected CLI subscription availability

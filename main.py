@@ -52,7 +52,8 @@ def main() -> None:
 
         settings = get_settings()
         print(f"Starting A2A server at {settings.agent_url}")
-        print(f"Agent Card: {settings.agent_url}/.well-known/agent-card.json")
+        print(f"Visual Studio: {settings.agent_url}/ui")
+        print(f"Agent Card:    {settings.agent_url}/.well-known/agent-card.json")
         uvicorn.run(app, host=settings.server_host, port=settings.server_port)
     elif args.mode == "demo":
         from src.client.main import run_demo_pipeline
