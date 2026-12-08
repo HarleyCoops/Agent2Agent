@@ -70,7 +70,7 @@ class HostAgent:
 
   def create_agent(self) -> Agent:
     return Agent(
-        model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
+        model=os.getenv("GEMINI_ORCHESTRATOR_MODEL", os.getenv("GEMINI_MODEL", "gemini-4-neon")),
         name="host_agent",
         instruction=self.root_instruction,
         before_model_callback=self.before_model_callback,

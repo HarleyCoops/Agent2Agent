@@ -113,11 +113,12 @@ Agent2Agent/
 
 The agent supports both **Google Gemini** and **OpenAI** models out of the box. Provider selection is automatic based on which API key is present, or can be pinned explicitly via `LLM_PROVIDER`.
 
-| Provider | Env Key(s) | Default Model | Recommended Reasoning / Upgrade Options |
+| Provider | Env Key(s) | Default Model | Other Gemini 4 / Upgrade Options |
 | :--- | :--- | :--- | :--- |
-| **Google Gemini** | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-3.8-flash` | `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen` |
+| **Google Gemini 4 (Agents)** | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-4-hydrogen` | `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon` |
+| **Google Gemini 4 (Multi-Agent Host)** | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-4-neon` | Configurable via `GEMINI_ORCHESTRATOR_MODEL` / `GEMINI_MODEL` |
 | **Google Gemini (Image Sample)** | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-3.1-flash-image` | Configurable via `GEMINI_IMAGE_MODEL` |
-| **OpenAI** | `OPENAI_API_KEY` | `gpt-6.2-sol` | `gpt-6.2-astra`, `gpt-6-luna` |
+| **OpenAI (Optional Fallback)** | `OPENAI_API_KEY` | `gpt-6.2-sol` | `gpt-6.2-astra`, `gpt-6-luna` |
 
 ### Environment Variables (`.env`)
 
@@ -131,9 +132,9 @@ cp .env.example .env
 # Optional: "google" or "openai" (auto-detected if left blank)
 LLM_PROVIDER=
 
-# Google Gemini
+# Google Gemini 4 (Primary Default)
 GEMINI_API_KEY=your_actual_key
-GEMINI_MODEL=gemini-3.8-flash
+GEMINI_MODEL=gemini-4-hydrogen
 
 # OpenAI
 OPENAI_API_KEY=
@@ -271,7 +272,7 @@ asyncio.run(main())
 
 ## Multi-Framework Reference Samples (`A2A/`)
 
-In addition to the root FastAPI + LangGraph implementation, [`A2A/samples/python`](A2A/samples/python) provides multi-framework A2A reference agents updated to use `gemini-3.8-flash` (and `gemini-3.1-flash-image` for multimodal generation):
+In addition to the root FastAPI + LangGraph implementation, [`A2A/samples/python`](A2A/samples/python) provides multi-framework A2A reference agents updated to use **Gemini 4** (`gemini-4-hydrogen` for worker agents, `gemini-4-neon` for the multi-agent host orchestrator, and `gemini-3.1-flash-image` for native image output):
 
 | Sample | Path | Framework | Highlights |
 | :--- | :--- | :--- | :--- |

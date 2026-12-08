@@ -223,7 +223,7 @@ def test_image_generation_agent_init(mocker):
   agent = ImageGenerationAgent()
 
   mock_llm_class.assert_called_once_with(
-      model="gemini/gemini-3.8-flash", api_key="fake_key_for_init"
+      model="gemini/gemini-4-hydrogen", api_key="fake_key_for_init"
   )
   mock_agent_class.assert_called_once()
   mock_task_class.assert_called_once()

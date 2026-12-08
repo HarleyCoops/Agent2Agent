@@ -46,7 +46,7 @@ def get_exchange_rate(
 class CurrencyAgent:
     def __init__(self):
         self.model = ChatGoogleGenerativeAI(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+            model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
         )
         self.tools = [get_exchange_rate]
         self.graph = create_react_agent(

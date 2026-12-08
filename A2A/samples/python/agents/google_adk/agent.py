@@ -177,7 +177,7 @@ class ReimbursementAgent:
   def _build_agent(self) -> LlmAgent:
     """Builds the LLM agent for the reimbursement agent."""
     return LlmAgent(
-        model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash"),
+        model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen"),
         name="reimbursement_agent",
         description=(
             "This agent handles the reimbursement process for the employees"

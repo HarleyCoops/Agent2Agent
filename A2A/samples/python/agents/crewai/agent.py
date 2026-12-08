@@ -139,7 +139,7 @@ class ImageGenerationAgent:
   def __init__(self):
 
     self.model = LLM(
-        model=os.getenv("CREWAI_MODEL", "gemini/gemini-3.8-flash"),
+        model=os.getenv("CREWAI_MODEL", "gemini/gemini-4-hydrogen"),
         api_key=get_api_key(),
     )
 

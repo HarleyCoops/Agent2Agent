@@ -152,7 +152,7 @@ def test_provider_autodetection_and_missing_key_error(monkeypatch: pytest.Monkey
 
     settings = get_settings()
     assert settings.llm_provider is None
-    assert settings.gemini_model == "gemini-3.8-flash"
+    assert settings.gemini_model == "gemini-4-hydrogen"
     assert settings.openai_model == "gpt-6.2-sol"
 
     with pytest.raises(MissingLLMConfigurationError):
