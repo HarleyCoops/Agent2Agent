@@ -21,7 +21,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable, RunnableLambda
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 
 from ..config import DEFAULT_GEMINI_MODEL, get_settings
 
@@ -333,6 +333,7 @@ class FallbackCLIChatModel(_StructuredCLIMixin, BaseChatModel):
 
     primary: BaseChatModel
     fallback: BaseChatModel
+    _primary_auth_failed: bool = PrivateAttr(default=False)
 
     @property
     def _llm_type(self) -> str:
@@ -345,24 +346,35 @@ class FallbackCLIChatModel(_StructuredCLIMixin, BaseChatModel):
         run_manager: Optional[CallbackManagerForLLMRun] = None,
         **kwargs: Any,
     ) -> ChatResult:
-        try:
-            return self.primary._generate(
-                messages, stop=stop, run_manager=run_manager, **kwargs
-            )
-        except Exception as primary_exc:
-            logger.warning(
-                "Primary Gemini CLI subscription call failed (%s); falling back to OpenAI Codex CLI.",
-                primary_exc,
-            )
+        if not self._primary_auth_failed:
             try:
-                return self.fallback._generate(
+                return self.primary._generate(
                     messages, stop=stop, run_manager=run_manager, **kwargs
                 )
-            except Exception as fallback_exc:
-                raise CLIExecutionError(
-                    f"Both CLI subscription providers failed. "
-                    f"Gemini CLI error: {primary_exc} | Codex CLI error: {fallback_exc}"
-                ) from fallback_exc
+            except Exception as primary_exc:
+                err_lower = str(primary_exc).lower()
+                if any(
+                    tok in err_lower
+                    for tok in ("projectidrequirederror", "authenticating", "not found")
+                ):
+                    self._primary_auth_failed = True
+                logger.warning(
+                    "Primary Gemini CLI subscription call failed (%s); falling back to OpenAI Codex CLI.",
+                    primary_exc,
+                )
+                try:
+                    return self.fallback._generate(
+                        messages, stop=stop, run_manager=run_manager, **kwargs
+                    )
+                except Exception as fallback_exc:
+                    raise CLIExecutionError(
+                        f"Both CLI subscription providers failed. "
+                        f"Gemini CLI error: {primary_exc} | Codex CLI error: {fallback_exc}"
+                    ) from fallback_exc
+
+        return self.fallback._generate(
+            messages, stop=stop, run_manager=run_manager, **kwargs
+        )
 
 
 def get_chat_model(

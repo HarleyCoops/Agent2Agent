@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from urllib.parse import urlparse
 import uuid
 from typing import Any, AsyncIterator, Callable, Dict, Iterator, Optional
 
@@ -39,12 +40,22 @@ class A2AClient:
         self.timeout = timeout
         self._transport = transport
         self._async_transport = async_transport
+        parsed_host = (urlparse(self.url).hostname or "").lower()
+        self._trust_env = parsed_host not in {"localhost", "127.0.0.1", "::1"}
 
     def _sync_client(self) -> httpx.Client:
-        return httpx.Client(timeout=self.timeout, transport=self._transport)
+        return httpx.Client(
+            timeout=self.timeout,
+            transport=self._transport,
+            trust_env=self._trust_env,
+        )
 
     def _async_client(self) -> httpx.AsyncClient:
-        return httpx.AsyncClient(timeout=self.timeout, transport=self._async_transport)
+        return httpx.AsyncClient(
+            timeout=self.timeout,
+            transport=self._async_transport,
+            trust_env=self._trust_env,
+        )
 
     @staticmethod
     def _build_rpc_envelope(method: str, params: Dict[str, Any]) -> Dict[str, Any]:

@@ -133,9 +133,10 @@ class CurrencyConverter:
         if live_enabled:
             try:
                 response = httpx.get(
-                    f"https://api.frankfurter.app/{effective_date}",
-                    params={"from": src, "to": dst},
+                    f"https://api.frankfurter.dev/v1/{effective_date}",
+                    params={"base": src, "symbols": dst},
                     timeout=self.timeout,
+                    follow_redirects=True,
                 )
                 if response.status_code == 200:
                     payload = response.json()

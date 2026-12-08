@@ -18,9 +18,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--mode",
-        choices=["server", "client"],
+        choices=["server", "client", "demo"],
         default="server",
-        help="Run mode: 'server' (FastAPI JSON-RPC + SSE) or 'client' (interactive CLI)",
+        help="Run mode: 'server' (FastAPI JSON-RPC + SSE), 'client' (interactive CLI), or 'demo' (automated pipeline)",
     )
     parser.add_argument(
         "--host",
@@ -54,6 +54,10 @@ def main() -> None:
         print(f"Starting A2A server at {settings.agent_url}")
         print(f"Agent Card: {settings.agent_url}/.well-known/agent-card.json")
         uvicorn.run(app, host=settings.server_host, port=settings.server_port)
+    elif args.mode == "demo":
+        from src.client.main import run_demo_pipeline
+
+        run_demo_pipeline(server_url=args.url)
     else:
         from src.client.main import run_client
 

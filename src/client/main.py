@@ -5,6 +5,8 @@ from __future__ import annotations
 import uuid
 from typing import Any, Dict, Optional
 
+import httpx
+
 from ..config import get_settings
 from ..utils.sentry import capture_exception, initialize_sentry, set_context
 from .a2a_client import A2AClient
@@ -132,6 +134,71 @@ def run_client(server_url: Optional[str] = None) -> None:
             print(f"Error: {exc}")
             if error_id:
                 print(f"Sentry Error ID: {error_id}")
+
+
+def run_demo_pipeline(server_url: Optional[str] = None) -> None:
+    """Execute a full automated end-to-end A2A pipeline run against a live server."""
+    settings = get_settings()
+    target_url = (server_url or settings.agent_url).rstrip("/")
+    client = A2AClient(target_url, timeout=180.0)
+
+    print("=" * 68)
+    print(f"A2A LIVE PIPELINE RUN -> {target_url}")
+    print("=" * 68)
+
+    # 1. Health check
+    with client._sync_client() as http_client:
+        health = http_client.get(f"{target_url}/health").json()
+    print("\n[1/5] Server Health (/health):")
+    for k, v in health.items():
+        print(f"  {k}: {v}")
+
+    # 2. Agent Card Discovery
+    card = client.get_agent_card()
+    print("\n[2/5] Agent Card Discovery (/.well-known/agent-card.json):")
+    print(f"  Name:        {card['name']} (v{card['version']})")
+    print(f"  Streaming:   {card['capabilities']['streaming']}")
+    print(f"  Skills:      {', '.join(s['id'] for s in card['skills'])}")
+
+    session_id = str(uuid.uuid4())
+
+    # 3. Single-turn synchronous task
+    print("\n[3/5] Single-Turn Task (tasks/send): 'Convert 250 USD to EUR'")
+    fx_task_id = str(uuid.uuid4())
+    fx_task = client.send_task(fx_task_id, session_id, "Convert 250 USD to EUR")
+    print_task_result(fx_task)
+
+    # 4. Multi-turn input-required task + tasks/get history
+    print("\n[4/5] Multi-Turn Task (tasks/send -> input-required -> follow-up -> tasks/get)")
+    multi_task_id = str(uuid.uuid4())
+    print("  Turn 1 User: 'Convert 150 GBP'")
+    turn1 = client.send_task(multi_task_id, session_id, "Convert 150 GBP")
+    print_task_result(turn1)
+
+    print("  Turn 2 User: 'into JPY'")
+    turn2 = client.send_task(multi_task_id, session_id, "into JPY")
+    print_task_result(turn2)
+
+    history_task = client.get_task(multi_task_id, include_history=True)
+    print(f"  tasks/get history ({len(history_task.get('history', []))} messages):")
+    for idx, msg in enumerate(history_task.get("history", []), start=1):
+        print(f"    {idx}. [{msg['role']}] {msg['parts'][0]['text']}")
+
+    # 5. SSE streaming task + cancellation check
+    print("\n[5/5] SSE Streaming Task (tasks/sendSubscribe): 'What is the weather in Tokyo?'")
+    stream_task_id = str(uuid.uuid4())
+    client.stream_task(
+        stream_task_id,
+        session_id,
+        "What is the weather in Tokyo?",
+        handle_stream_event,
+    )
+
+    canceled = client.cancel_task(fx_task_id)
+    print(f"\n[Lifecycle Check] tasks/cancel({fx_task_id[:8]}...) -> state={canceled['status']['state']}")
+    print("=" * 68)
+    print("PIPELINE COMPLETED SUCCESSFULLY")
+    print("=" * 68)
 
 
 if __name__ == "__main__":
